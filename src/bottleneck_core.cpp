@@ -1180,7 +1180,7 @@ bool mandatory_flow_within(const DistanceTable& table, double threshold, SolverS
 // opposite colors at the ends imply both ends are on the same side, so at
 // most one of them can be mandatory. Either color works on a cycle.
 bool mandatory_sparse_flow_within(const DistanceTable& table, double threshold,
-                                  std::size_t left, std::size_t right,
+                                  std::size_t left, std::size_t right, bool packed,
                                   SolverStats* stats, std::vector<int>& scratch) {
   if (stats != nullptr) {
     stats->mandatory_vertices += left + right;
@@ -1194,6 +1194,7 @@ bool mandatory_sparse_flow_within(const DistanceTable& table, double threshold,
   // Search the unit-capacity residual graph lazily. Only target vertices need
   // a predecessor: each occupied target has exactly one outgoing matched edge.
   const double window = detail::enclosing_radius(threshold);
+  std::vector<std::uint64_t> masks;
   const auto cover = [&](bool reverse) {
     const auto& births = reverse ? table.second_births : table.first_births;
     const auto& diagonal = reverse ? table.second_diagonal : table.first_diagonal;
@@ -1201,6 +1202,12 @@ bool mandatory_sparse_flow_within(const DistanceTable& table, double threshold,
     const auto& order = reverse ? table.first_birth_order : table.second_birth_order;
     constexpr int unseen = -2;
     const std::size_t size = order.size();
+    const std::size_t words = (size + 63) / 64;
+    if (packed) {
+      // Only real-to-real edges need storage. The last row tracks targets
+      // not yet visited by the current search.
+      masks.assign((births.size() + 1) * words, 0);
+    }
     scratch.resize(3 * size);
     int* match = scratch.data();
     int* parent = match + size;
@@ -1213,6 +1220,23 @@ bool mandatory_sparse_flow_within(const DistanceTable& table, double threshold,
       }
       if (stats != nullptr) {
         ++stats->augment_searches;
+      }
+      if (packed) {
+        // Build each mandatory row once, before it can occur in a path.
+        for (std::size_t w = 0; w < words; ++w) {
+          std::uint64_t bits = 0;
+          const std::size_t end = (std::min)(size, 64 * (w + 1));
+          for (std::size_t j = 64 * w; j < end; ++j) {
+            const double d = reverse ? table.cross_distance(j, start)
+                                     : table.cross_distance(start, j);
+            bits |= static_cast<std::uint64_t>(d <= threshold) << (j % 64);
+          }
+          masks[start * words + w] = bits;
+        }
+        if (stats != nullptr) {
+          stats->adjacency_checks += size;
+        }
+        std::fill_n(masks.data() + births.size() * words, words, ~std::uint64_t{0});
       }
       std::size_t head = 0;
       std::size_t tail = 0;
@@ -1232,23 +1256,35 @@ bool mandatory_sparse_flow_within(const DistanceTable& table, double threshold,
             free_target = static_cast<int>(target);
           }
         };
-        const double birth = births[source];
-        auto it = std::lower_bound(sorted.begin(), sorted.end(), birth - window);
-        for (; it != sorted.end() && *it <= birth + window; ++it) {
-          const std::size_t target = order[static_cast<std::size_t>(it - sorted.begin())];
-          if (parent[target] != unseen) {
-            continue;
+        if (packed) {
+          auto* remaining = masks.data() + births.size() * words;
+          for (std::size_t w = 0; w < words && free_target == unmatched; ++w) {
+            auto edges = masks[source * words + w] & remaining[w];
+            remaining[w] ^= edges;
+            while (edges != 0 && free_target == unmatched) {
+              visit(w * 64 + std::countr_zero(edges));
+              edges &= edges - 1;
+            }
           }
-          if (stats != nullptr) {
-            ++stats->x_window_candidates;
-            ++stats->adjacency_checks;
-          }
-          const double d = reverse ? table.cross_distance(target, source)
-                                   : table.cross_distance(source, target);
-          if (d <= threshold) {
-            visit(target);
-            if (free_target != unmatched) {
-              break;
+        } else {
+          const double birth = births[source];
+          auto it = std::lower_bound(sorted.begin(), sorted.end(), birth - window);
+          for (; it != sorted.end() && *it <= birth + window; ++it) {
+            const std::size_t target = order[static_cast<std::size_t>(it - sorted.begin())];
+            if (parent[target] != unseen) {
+              continue;
+            }
+            if (stats != nullptr) {
+              ++stats->x_window_candidates;
+              ++stats->adjacency_checks;
+            }
+            const double d = reverse ? table.cross_distance(target, source)
+                                     : table.cross_distance(source, target);
+            if (d <= threshold) {
+              visit(target);
+              if (free_target != unmatched) {
+                break;
+              }
             }
           }
         }
@@ -1357,12 +1393,15 @@ double sampled_cross_density(const DistanceTable& table, double threshold, Solve
   if (total == 0) {
     return 0.0;
   }
-  const std::size_t sample_count = (std::min)(std::size_t{64}, total);
+  const std::size_t sample_count = (std::min)(std::size_t{256}, total);
   std::size_t allowed = 0;
   for (std::size_t sample = 0; sample < sample_count; ++sample) {
     const std::size_t flat = sample * total / sample_count;
     const std::size_t left = flat / table.second.size();
-    const std::size_t right = flat % table.second.size();
+    // A linear stride alone probes only column zero for common square sizes.
+    // An odd stride permutes the 256 column samples.
+    const auto offset = (sample * 37 % sample_count) * table.second.size() / sample_count;
+    const std::size_t right = (flat + offset) % table.second.size();
     if (stats != nullptr) {
       ++stats->adjacency_checks;
     }
@@ -1398,9 +1437,9 @@ bool finite_within(const DistanceTable& table, double threshold, const SolverCon
     const bool sparse = matcher == MatcherStrategy::mandatory_sparse_flow ||
                         optional_pairs >= 0.75 * pairs ||
                         sampled_cross_density(table, threshold, stats) <= 0.03;
-    if (sparse) {
-      return mandatory_sparse_flow_within(table, threshold, left, right, stats,
-                                          scratch);
+    if (sparse || config.adjacency == AdjacencyStrategy::adaptive) {
+      return mandatory_sparse_flow_within(table, threshold, left, right, !sparse,
+                                          stats, scratch);
     }
   }
   if (matcher == MatcherStrategy::adaptive) {
