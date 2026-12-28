@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -39,23 +40,19 @@ class KdRangeIndex {
     if (stats != nullptr) {
       ++stats->geometric_queries;
     }
-    const double min_birth = std::nextafter(query.birth - radius,
-                                            -std::numeric_limits<double>::infinity());
-    const double max_birth = std::nextafter(query.birth + radius,
-                                            std::numeric_limits<double>::infinity());
-    const double min_death = std::nextafter(query.death - radius,
-                                            -std::numeric_limits<double>::infinity());
-    const double max_death = std::nextafter(query.death + radius,
-                                            std::numeric_limits<double>::infinity());
-    return visit(root_, min_birth, max_birth, min_death, max_death, stats, function);
+    const double window = enclosing_radius(radius);
+    return visit(root_, query.birth - window, query.birth + window,
+                 query.death - window, query.death + window, stats, function);
   }
 
-  ActiveState active_state(const std::vector<int>& match_right) const {
+  ActiveState active_state(std::span<const int> match_right = {}) const {
     ActiveState state;
-    state.active_points.resize(points_.size(), 0);
-    for (std::size_t point = 0; point < points_.size(); ++point) {
-      state.active_points[point] =
-          static_cast<std::uint8_t>(match_right[point] == unmatched);
+    state.active_points.resize(points_.size(), 1);
+    if (!match_right.empty()) {
+      for (std::size_t point = 0; point < points_.size(); ++point) {
+        state.active_points[point] =
+            static_cast<std::uint8_t>(match_right[point] == unmatched);
+      }
     }
     state.remaining.resize(nodes_.size(), 0);
     fill_remaining(root_, state);
@@ -67,16 +64,9 @@ class KdRangeIndex {
     if (stats != nullptr) {
       ++stats->geometric_queries;
     }
-    return take(root_, query, radius,
-                std::nextafter(query.birth - radius,
-                               -std::numeric_limits<double>::infinity()),
-                std::nextafter(query.birth + radius,
-                               std::numeric_limits<double>::infinity()),
-                std::nextafter(query.death - radius,
-                               -std::numeric_limits<double>::infinity()),
-                std::nextafter(query.death + radius,
-                               std::numeric_limits<double>::infinity()),
-                state, stats);
+    const double window = enclosing_radius(radius);
+    return take(root_, query, radius, query.birth - window, query.birth + window,
+                query.death - window, query.death + window, state, stats);
   }
 
  private:
@@ -250,6 +240,10 @@ class GeometricMatchOracle {
       if (stats != nullptr) {
         ++stats->bfs_phases;
       }
+      // Projected vertices at the same depth have the same diagonal successors.
+      // A failed DFS marks its target dead for this phase, and a successful
+      // edge now leads to this depth instead of the next one.
+      diagonal_cursors_.assign(side_size_, 0);
       bool augmented = false;
       for (std::size_t left = 0; left < side_size_; ++left) {
         if (match_left_[left] == unmatched) {
@@ -299,6 +293,7 @@ class GeometricMatchOracle {
 
   template <class Function>
   bool for_each_neighbor(std::size_t left, double radius, SolverStats* stats,
+                         std::size_t& next_diagonal, KdRangeIndex::ActiveState* unseen,
                          Function&& function) const {
     const std::size_t n = first_.finite_points().size();
     const std::size_t m = second_.finite_points().size();
@@ -309,7 +304,18 @@ class GeometricMatchOracle {
         }
         return function(static_cast<int>(right));
       };
-      if (!second_index_.for_each_in_square(first_.finite_points()[left], radius, stats, cross)) {
+      const Point& point = first_.finite_points()[left];
+      if (unseen != nullptr) {
+        while (true) {
+          const int right = second_index_.take_any_in_square(point, radius, *unseen, stats);
+          if (right == unmatched) {
+            break;
+          }
+          if (!function(right)) {
+            return false;
+          }
+        }
+      } else if (!second_index_.for_each_in_square(point, radius, stats, cross)) {
         return false;
       }
       if (first_.finite_diagonal_distances()[left] <= radius) {
@@ -331,11 +337,11 @@ class GeometricMatchOracle {
         return false;
       }
     }
-    for (std::size_t projected_first = 0; projected_first < n; ++projected_first) {
+    while (next_diagonal < n) {
       if (stats != nullptr) {
         ++stats->emitted_edges;
       }
-      if (!function(static_cast<int>(m + projected_first))) {
+      if (!function(static_cast<int>(m + next_diagonal++))) {
         return false;
       }
     }
@@ -405,43 +411,51 @@ class GeometricMatchOracle {
         distance_[left] = unmatched;
       }
     }
-    bool found_free_right = false;
+    // The first visit to a right vertex discovers its mate at minimum depth.
+    // Consume each KD point and the shared diagonal range once per BFS.
+    auto unseen = second_index_.active_state();
+    std::size_t next_diagonal = 0;
     for (std::size_t head = 0; head < queue.size(); ++head) {
       const int left = queue[head];
-      for_each_neighbor(static_cast<std::size_t>(left), radius, stats, [&](int right) {
+      const auto discover = [&](int right) {
         const int next_left = match_right_[static_cast<std::size_t>(right)];
         if (next_left == unmatched) {
-          found_free_right = true;
-        } else if (distance_[static_cast<std::size_t>(next_left)] == unmatched) {
+          return false;
+        }
+        if (distance_[static_cast<std::size_t>(next_left)] == unmatched) {
           distance_[static_cast<std::size_t>(next_left)] =
               distance_[static_cast<std::size_t>(left)] + 1;
           queue.push_back(next_left);
         }
         return true;
-      });
+      };
+      if (!for_each_neighbor(static_cast<std::size_t>(left), radius, stats,
+                             next_diagonal, &unseen, discover)) {
+        return true;
+      }
     }
-    return found_free_right;
+    return false;
   }
 
   bool dfs(int left, double radius, SolverStats* stats) {
-    bool matched = false;
-    for_each_neighbor(static_cast<std::size_t>(left), radius, stats, [&](int right) {
+    const auto index = static_cast<std::size_t>(left);
+    auto& cursor = diagonal_cursors_[static_cast<std::size_t>(distance_[index])];
+    const auto augment = [&](int right) {
       const int next_left = match_right_[static_cast<std::size_t>(right)];
       if (next_left == unmatched ||
-          (distance_[static_cast<std::size_t>(next_left)] ==
-               distance_[static_cast<std::size_t>(left)] + 1 &&
+          (distance_[static_cast<std::size_t>(next_left)] == distance_[index] + 1 &&
            dfs(next_left, radius, stats))) {
-        match_left_[static_cast<std::size_t>(left)] = right;
+        match_left_[index] = right;
         match_right_[static_cast<std::size_t>(right)] = left;
-        matched = true;
         return false;
       }
       return true;
-    });
-    if (!matched) {
-      distance_[static_cast<std::size_t>(left)] = unmatched;
+    };
+    if (!for_each_neighbor(index, radius, stats, cursor, nullptr, augment)) {
+      return true;
     }
-    return matched;
+    distance_[index] = unmatched;
+    return false;
   }
 
   const PreparedDiagram& first_;
@@ -451,6 +465,7 @@ class GeometricMatchOracle {
   std::vector<int> match_left_;
   std::vector<int> match_right_;
   std::vector<int> distance_;
+  std::vector<std::size_t> diagonal_cursors_;
   double current_radius_ = std::numeric_limits<double>::infinity();
 };
 
@@ -473,11 +488,10 @@ std::vector<double> annulus_candidates(const PreparedDiagram& first,
 
   const auto& sorted_births = second.sorted_finite_births();
   const auto& birth_order = second.finite_birth_order();
+  const double window = enclosing_radius(upper);
   for (const Point& point : first.finite_points()) {
-    const double min_birth = std::nextafter(point.birth - upper,
-                                            -std::numeric_limits<double>::infinity());
-    const double max_birth = std::nextafter(point.birth + upper,
-                                            std::numeric_limits<double>::infinity());
+    const double min_birth = point.birth - window;
+    const double max_birth = point.birth + window;
     auto begin = std::lower_bound(sorted_births.begin(), sorted_births.end(), min_birth);
     const auto end = std::upper_bound(begin, sorted_births.end(), max_birth);
     for (; begin != end; ++begin) {

@@ -427,10 +427,9 @@ class ThresholdGraph {
     const std::size_t m = table_.second.size();
     if (left < n) {
       const double birth = table_.first_births[left];
-      const double lower = std::nextafter(birth - threshold_,
-                                          -std::numeric_limits<double>::infinity());
-      const double upper = std::nextafter(birth + threshold_,
-                                          std::numeric_limits<double>::infinity());
+      const double window = detail::enclosing_radius(threshold_);
+      const double lower = birth - window;
+      const double upper = birth + window;
       auto begin = std::lower_bound(table_.second_sorted_births.begin(),
                                     table_.second_sorted_births.end(), lower);
       const auto end = std::upper_bound(begin, table_.second_sorted_births.end(), upper);
@@ -1217,12 +1216,11 @@ bool mandatory_sparse_flow_within(const DistanceTable& table, double threshold,
     return true;
   }
 
+  const double window = detail::enclosing_radius(threshold);
   for (std::size_t left = 0; left < n; ++left) {
     const double birth = table.first_births[left];
-    const double lower = std::nextafter(
-        birth - threshold, -std::numeric_limits<double>::infinity());
-    const double upper = std::nextafter(
-        birth + threshold, std::numeric_limits<double>::infinity());
+    const double lower = birth - window;
+    const double upper = birth + window;
     auto begin = std::lower_bound(table.second_sorted_births.begin(),
                                   table.second_sorted_births.end(), lower);
     const auto end = std::upper_bound(begin, table.second_sorted_births.end(), upper);
@@ -1440,13 +1438,12 @@ std::vector<double> candidates(const DistanceTable& table, CandidateStrategy str
       !multiplicity_compressed) {
     const double upper_bound =
         (std::max)(table.first_max_diagonal, table.second_max_diagonal);
+    const double window = detail::enclosing_radius(upper_bound);
     std::uint64_t retained_cross = 0;
     for (std::size_t first : first_indices) {
       const double birth = table.first_births[first];
-      const double lower = std::nextafter(
-          birth - upper_bound, -std::numeric_limits<double>::infinity());
-      const double upper = std::nextafter(
-          birth + upper_bound, std::numeric_limits<double>::infinity());
+      const double lower = birth - window;
+      const double upper = birth + window;
       auto begin = std::lower_bound(table.second_sorted_births.begin(),
                                     table.second_sorted_births.end(), lower);
       const auto end = std::upper_bound(begin, table.second_sorted_births.end(), upper);
@@ -1760,17 +1757,13 @@ std::uint64_t x_window_pair_count(const PreparedDiagram& first,
   std::size_t lower_index = 0;
   std::size_t upper_index = 0;
   for (double birth : first_births) {
-    const double lower = std::nextafter(birth - upper,
-                                        -std::numeric_limits<double>::infinity());
-    const double higher = std::nextafter(birth + upper,
-                                         std::numeric_limits<double>::infinity());
     while (lower_index < second_births.size() &&
-           second_births[lower_index] < lower) {
+           birth - second_births[lower_index] > upper) {
       ++lower_index;
     }
     upper_index = (std::max)(upper_index, lower_index);
     while (upper_index < second_births.size() &&
-           second_births[upper_index] <= higher) {
+           second_births[upper_index] - birth <= upper) {
       ++upper_index;
     }
     x_window_pairs += static_cast<std::uint64_t>(upper_index - lower_index);

@@ -238,6 +238,64 @@ void geometric_floating_boundaries() {
                                     std::nextafter(expected, 0.0), geometric)) {
     fail("geometric large-coordinate previous threshold accepted");
   }
+
+  // The rounded coordinate distance is 1, but nextafter(-1 + 1, +inf)
+  // still lies below 2^-54. Exercise both window endpoints and both axes.
+  const double tiny = std::ldexp(1.0, -54);
+  const auto check_window = [&](Point a, Point b) {
+    const PreparedDiagram x(Diagram{a});
+    const PreparedDiagram y(Diagram{b});
+    for (const auto matcher : {MatcherStrategy::geometric_hopcroft_karp,
+                               MatcherStrategy::mandatory_sparse_flow,
+                               MatcherStrategy::reusable_greedy_kuhn}) {
+      SolverConfig config = geometric;
+      config.matcher = matcher;
+      if (matcher != MatcherStrategy::geometric_hopcroft_karp) {
+        config.candidates = CandidateStrategy::x_sweep_clipped;
+        config.threshold = ThresholdStrategy::quickselect;
+        config.adjacency = AdjacencyStrategy::x_sweep_csr;
+      }
+      if (!bottleneck::bottleneck_within(x, y, 1.0, config) ||
+          bottleneck::bottleneck_within(x, y, std::nextafter(1.0, 0.0), config)) {
+        fail("window rounding changed the inclusive threshold");
+      }
+      expect_equal(bottleneck::bottleneck_distance(x, y, config), 1.0,
+                   "window rounding at zero");
+    }
+  };
+  check_window({-1.0, 3.0}, {tiny, 3.0});
+  check_window({1.0, 4.0}, {-tiny, 4.0});
+  check_window({-4.0, -1.0}, {-4.0, tiny});
+  check_window({-3.0, 1.0}, {-3.0, -tiny});
+}
+
+void geometric_layered_augmentation() {
+  // The first point in every group takes the only real neighbor of the
+  // second. The latter cannot reach the diagonal, so greedy must be repaired.
+  Diagram x;
+  Diagram y;
+  for (int i = 0; i < 24; ++i) {
+    const double b = 16.0 * i;
+    x.insert(x.end(), {{b, b + 2.0}, {b - 0.5, b + 3.5}, {b + 8.0, b + 11.0}});
+    y.insert(y.end(), {{b, b + 3.0}, {b + 8.0, b + 10.0}, {b + 7.5, b + 11.5}});
+  }
+  SolverConfig config;
+  config.threshold = ThresholdStrategy::geometric_refinement;
+  config.matcher = MatcherStrategy::geometric_hopcroft_karp;
+  const PreparedDiagram first(x);
+  const PreparedDiagram second(y);
+  SolverStats stats;
+  if (!bottleneck::bottleneck_within(first, second, 1.0, config, &stats) ||
+      stats.bfs_phases == 0 || stats.augment_searches < 24) {
+    fail("geometric search failed to repair competing diagonal paths");
+  }
+  if (bottleneck::bottleneck_within(first, second, std::nextafter(1.0, 0.0), config)) {
+    fail("geometric search accepted a threshold below the diagonal cost");
+  }
+  expect_equal(bottleneck::bottleneck_distance(first, second, config), 1.0,
+               "geometric refinement must reset visited points between radii");
+  expect_equal(bottleneck::bottleneck_distance(second, first), 1.0,
+               "reversed geometric layered matching");
 }
 
 void multiplicity_flow_differential() {
@@ -733,6 +791,7 @@ int main() {
   randomized_differential();
   geometric_differential();
   geometric_floating_boundaries();
+  geometric_layered_augmentation();
   multiplicity_flow_differential();
   mandatory_partial_flow_differential();
   component_structure_stats();
