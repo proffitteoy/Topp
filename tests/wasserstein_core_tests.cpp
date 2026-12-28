@@ -854,6 +854,62 @@ void dense_graph_workspace() {
   }
 }
 
+void sparse_component_workspace() {
+  // Three chains with unequal sides, a tiny component and isolated vertices.
+  // All coordinates are dyadic so the reference can use raw edge costs.
+  Diagram first{{-8, -6}, {-16, -14}};
+  Diagram second{{-8, -6}, {-24, -22}};
+  for (int group = 0; group < 3; ++group) {
+    for (int i = 0; i < 50 + group; ++i) {
+      const double x = 64.0 * group + i * 0.75;
+      first.push_back({x, x + 2.0});
+      if (i != 0 || group == 0) {
+        second.push_back({x + 0.5, x + 2.5});
+      }
+    }
+  }
+  bottleneck::WassersteinWorkspace workspace;
+  for (auto metric : {WassersteinMetric::w1_linf, WassersteinMetric::w2_l2}) {
+    for (bool reverse : {false, true}) {
+      const PreparedDiagram a(reverse ? second : first);
+      const PreparedDiagram b(reverse ? first : second);
+      WassersteinConfig config{metric};
+      config.warm_start = WassersteinWarmStart::none;
+      config.candidates = WassersteinCandidateStrategy::dense_scalar;
+      config.graph = WassersteinGraphStrategy::csr;
+      config.components = WassersteinComponentStrategy::none;
+      config.matcher = WassersteinMatcherStrategy::dense_hungarian;
+      bottleneck::WassersteinStats reference;
+      const double expected = bottleneck::wasserstein_distance(a, b, config, &reference);
+      config.candidates = WassersteinCandidateStrategy::sweep_binary;
+      for (auto matcher : {WassersteinMatcherStrategy::sparse_sap_arena,
+                           WassersteinMatcherStrategy::sparse_sap}) {
+        config.matcher = matcher;
+        expect_near(bottleneck::wasserstein_distance(a, b, workspace, config),
+                    expected, "unpartitioned sparse matching");
+      }
+      config.candidates = WassersteinCandidateStrategy::adaptive;
+      config.graph = WassersteinGraphStrategy::adaptive;
+      for (auto strategy : {WassersteinComponentStrategy::parallel_sparse,
+                            WassersteinComponentStrategy::parallel_dense,
+                            WassersteinComponentStrategy::dense,
+                            WassersteinComponentStrategy::adaptive}) {
+        config.components = strategy;
+        bottleneck::WassersteinStats stats;
+        expect_near(bottleneck::wasserstein_distance(a, b, workspace, config, &stats),
+                    expected, "reused sparse component workspace");
+        if (stats.component_count != 4 || stats.augmentations == 0 ||
+            stats.sparse_fallbacks != 0 || stats.max_degree != reference.max_degree ||
+            stats.positive_edges != reference.positive_edges ||
+            stats.graph_bytes != reference.graph_bytes ||
+            stats.peak_graph_bytes != reference.graph_bytes) {
+          fail("sparse component counts or storage changed");
+        }
+      }
+    }
+  }
+}
+
 void near_identical_dense_w2_regression() {
   Diagram first;
   Diagram second;
@@ -970,6 +1026,7 @@ int main() {
   rectangular_dense_sap_differential();
   dense_sap_column_boundaries();
   dense_graph_workspace();
+  sparse_component_workspace();
   std::cout << "rectangular dense SAP differential passed\n" << std::flush;
   near_identical_dense_w2_regression();
   std::cout << "near-identical dense W2 regression passed\n" << std::flush;

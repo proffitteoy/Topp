@@ -1,6 +1,7 @@
 #include <bottleneck/wasserstein.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -3523,11 +3524,13 @@ MatchingResult solve_graph(const WeightedGraph& graph,
 }
 
 struct Component {
-  std::vector<std::size_t> rows;
-  std::vector<std::size_t> columns;
+  std::span<const std::size_t> rows;
+  std::span<const std::size_t> columns;
 };
 
 std::vector<Component> graph_components(const WeightedGraph& graph,
+                                        ActiveVertices& vertices,
+                                        std::vector<int>& column_map,
                                         WassersteinStats* stats) {
   // Store the transpose contiguously. Backward insertion leaves the offsets
   // at the start of each column and preserves ascending source row order.
@@ -3546,32 +3549,43 @@ std::vector<Component> graph_components(const WeightedGraph& graph,
       reverse[--offsets[column]] = row - 1;
     });
   }
-  std::vector<std::uint8_t> visited_columns(graph.columns, 0);
+  // Each vertex is appended once. Reserve both arrays before creating views
+  // so later components cannot invalidate an earlier span.
+  auto& rows = vertices.rows;
+  auto& columns = vertices.columns;
+  rows.clear();
+  columns.clear();
+  rows.reserve(graph.rows);
+  columns.reserve(graph.columns);
+  column_map.assign(graph.columns, -1);
   std::vector<Component> result;
   for (std::size_t start = 0; start < graph.rows; ++start) {
     if (visited_rows[start]) {
       continue;
     }
-    Component component;
+    const std::size_t row_begin = rows.size();
+    const std::size_t column_begin = columns.size();
     visited_rows[start] = true;
-    component.rows.push_back(start);
+    rows.push_back(start);
     // Use the row list as a BFS queue, expanding each new column immediately.
-    for (std::size_t head = 0; head < component.rows.size(); ++head) {
-      graph.for_each_edge(component.rows[head], [&](std::size_t column, double) {
-        if (visited_columns[column]) {
+    for (std::size_t head = row_begin; head < rows.size(); ++head) {
+      graph.for_each_edge(rows[head], [&](std::size_t column, double) {
+        if (column_map[column] >= 0) {
           return;
         }
-        visited_columns[column] = true;
-        component.columns.push_back(column);
+        column_map[column] = static_cast<int>(columns.size() - column_begin);
+        columns.push_back(column);
         for (std::size_t i = offsets[column]; i < offsets[column + 1]; ++i) {
           const std::size_t row = reverse[i];
           if (!visited_rows[row]) {
             visited_rows[row] = true;
-            component.rows.push_back(row);
+            rows.push_back(row);
           }
         }
       });
     }
+    const Component component{std::span(rows).subspan(row_begin),
+                              std::span(columns).subspan(column_begin)};
     if (stats != nullptr) {
       ++stats->component_count;
       stats->largest_component =
@@ -3579,43 +3593,47 @@ std::vector<Component> graph_components(const WeightedGraph& graph,
                      static_cast<std::uint64_t>(component.rows.size() +
                                                 component.columns.size()));
     }
-    result.push_back(std::move(component));
+    result.push_back(component);
   }
   return result;
 }
 
-WeightedGraph component_graph(const WeightedGraph& graph, const Component& component) {
-  std::vector<int> column_map(graph.columns, -1);
-  for (std::size_t index = 0; index < component.columns.size(); ++index) {
-    column_map[component.columns[index]] = static_cast<int>(index);
-  }
-  WeightedGraph local;
+void component_graph(const WeightedGraph& graph, const Component& component,
+                     std::span<const int> column_map, WeightedGraph& local) {
+  local.reset();
+  local.kind = StoredGraphKind::csr;
   local.rows = component.rows.size();
   local.columns = component.columns.size();
-  local.row_edges.resize(local.rows);
-  for (std::size_t local_row = 0; local_row < component.rows.size(); ++local_row) {
-    graph.for_each_edge(component.rows[local_row],
-                        [&](std::size_t column, double saving) {
-      const int local_column = column_map[column];
-      if (local_column >= 0) {
-        local.row_edges[local_row].push_back(
-            {static_cast<std::uint32_t>(local_column), saving});
-        ++local.edge_count;
-      }
-    });
+  if (graph.kind == StoredGraphKind::csr) {
+    std::size_t count = 0;
+    for (std::size_t row : component.rows) {
+      count += graph.offsets[row + 1] - graph.offsets[row];
+    }
+    local.column_indices.reserve(count);
+    local.weights.reserve(count);
   }
-  return local;
+  local.offsets.reserve(local.rows + 1);
+  local.offsets.push_back(0);
+  for (std::size_t row : component.rows) {
+    graph.for_each_edge(row, [&](std::size_t column, double saving) {
+      local.column_indices.push_back(static_cast<std::uint32_t>(column_map[column]));
+      local.weights.push_back(saving);
+    });
+    local.offsets.push_back(local.weights.size());
+  }
+  local.edge_count = local.weights.size();
 }
 
 MatchingResult exhaustive_component(const WeightedGraph& graph) {
   MatchingResult best(graph.rows);
-  std::vector<int> current(graph.rows, -1);
-  std::vector<bool> used(graph.columns, false);
+  std::array<int, tiny_component_limit> current;
+  current.fill(-1);
+  std::array<bool, tiny_component_limit> used{};
   const auto search = [&](auto&& self, std::size_t row, Weight saving) -> void {
     if (row == graph.rows) {
       if (saving > best.saving) {
         best.saving = saving;
-        best.row_to_column = current;
+        std::copy_n(current.begin(), graph.rows, best.row_to_column.begin());
       }
       return;
     }
@@ -3642,9 +3660,12 @@ MatchingResult solve_priced_restricted_graph(const WeightedGraph& graph,
   dual.row_potential.assign(graph.rows, Weight{0});
   dual.column_potential.assign(graph.columns, Weight{0});
   dual.valid = true;
-  const std::vector<Component> components = graph_components(graph, stats);
+  ActiveVertices vertices;
+  std::vector<int> column_map;
+  const auto components = graph_components(graph, vertices, column_map, stats);
+  WeightedGraph local;
   for (const Component& component : components) {
-    WeightedGraph local = component_graph(graph, component);
+    component_graph(graph, component, column_map, local);
     SparseDualState local_dual;
     MatchingResult local_matching;
     if (local.rows + local.columns <= tiny_component_limit) {
@@ -4144,7 +4165,9 @@ double wasserstein_distance_impl(const PreparedDiagram& first,
     }
   } else {
     const auto component_start = Clock::now();
-    const std::vector<Component> components = graph_components(graph, stats);
+    ActiveVertices vertices;
+    std::vector<int> column_map;
+    const auto components = graph_components(graph, vertices, column_map, stats);
     const auto component_stop = Clock::now();
     if (stats != nullptr) {
       stats->component_time_ns += elapsed_ns(component_start, component_stop);
@@ -4168,13 +4191,14 @@ double wasserstein_distance_impl(const PreparedDiagram& first,
       workers.reserve(thread_count);
       for (std::size_t worker = 0; worker < thread_count; ++worker) {
         workers.emplace_back([&] {
+          WeightedGraph local;
           while (true) {
             const std::size_t index = next_component.fetch_add(1);
             if (index >= components.size()) {
               break;
             }
             const Component& component = components[index];
-            WeightedGraph local = component_graph(graph, component);
+            component_graph(graph, component, column_map, local);
             ParallelComponentResult& result = results[index];
             if (local.rows + local.columns <= tiny_component_limit) {
               ++result.stats.tiny_components;
@@ -4226,8 +4250,7 @@ double wasserstein_distance_impl(const PreparedDiagram& first,
                WassersteinComponentStrategy::parallel_sparse) {
       component_strategy = WassersteinComponentStrategy::tiny_sparse;
     }
-    // Reuse the already measured decomposition through a local loop rather than
-    // calling solve_components, which would discover the same components again.
+    WeightedGraph local;
     for (const Component& component : components) {
       if ((component_strategy == WassersteinComponentStrategy::tiny_sparse ||
            component_strategy == WassersteinComponentStrategy::adaptive) &&
@@ -4266,7 +4289,7 @@ double wasserstein_distance_impl(const PreparedDiagram& first,
         }
         continue;
       }
-      WeightedGraph local = component_graph(graph, component);
+      component_graph(graph, component, column_map, local);
       const std::size_t vertex_count = local.rows + local.columns;
       const double density = local.rows == 0 || local.columns == 0
                                  ? 0.0
