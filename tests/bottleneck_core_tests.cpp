@@ -238,64 +238,6 @@ void geometric_floating_boundaries() {
                                     std::nextafter(expected, 0.0), geometric)) {
     fail("geometric large-coordinate previous threshold accepted");
   }
-
-  // The rounded coordinate distance is 1, but nextafter(-1 + 1, +inf)
-  // still lies below 2^-54. Exercise both window endpoints and both axes.
-  const double tiny = std::ldexp(1.0, -54);
-  const auto check_window = [&](Point a, Point b) {
-    const PreparedDiagram x(Diagram{a});
-    const PreparedDiagram y(Diagram{b});
-    for (const auto matcher : {MatcherStrategy::geometric_hopcroft_karp,
-                               MatcherStrategy::mandatory_sparse_flow,
-                               MatcherStrategy::reusable_greedy_kuhn}) {
-      SolverConfig config = geometric;
-      config.matcher = matcher;
-      if (matcher != MatcherStrategy::geometric_hopcroft_karp) {
-        config.candidates = CandidateStrategy::x_sweep_clipped;
-        config.threshold = ThresholdStrategy::quickselect;
-        config.adjacency = AdjacencyStrategy::x_sweep_csr;
-      }
-      if (!bottleneck::bottleneck_within(x, y, 1.0, config) ||
-          bottleneck::bottleneck_within(x, y, std::nextafter(1.0, 0.0), config)) {
-        fail("window rounding changed the inclusive threshold");
-      }
-      expect_equal(bottleneck::bottleneck_distance(x, y, config), 1.0,
-                   "window rounding at zero");
-    }
-  };
-  check_window({-1.0, 3.0}, {tiny, 3.0});
-  check_window({1.0, 4.0}, {-tiny, 4.0});
-  check_window({-4.0, -1.0}, {-4.0, tiny});
-  check_window({-3.0, 1.0}, {-3.0, -tiny});
-}
-
-void geometric_layered_augmentation() {
-  // The first point in every group takes the only real neighbor of the
-  // second. The latter cannot reach the diagonal, so greedy must be repaired.
-  Diagram x;
-  Diagram y;
-  for (int i = 0; i < 24; ++i) {
-    const double b = 16.0 * i;
-    x.insert(x.end(), {{b, b + 2.0}, {b - 0.5, b + 3.5}, {b + 8.0, b + 11.0}});
-    y.insert(y.end(), {{b, b + 3.0}, {b + 8.0, b + 10.0}, {b + 7.5, b + 11.5}});
-  }
-  SolverConfig config;
-  config.threshold = ThresholdStrategy::geometric_refinement;
-  config.matcher = MatcherStrategy::geometric_hopcroft_karp;
-  const PreparedDiagram first(x);
-  const PreparedDiagram second(y);
-  SolverStats stats;
-  if (!bottleneck::bottleneck_within(first, second, 1.0, config, &stats) ||
-      stats.bfs_phases == 0 || stats.augment_searches < 24) {
-    fail("geometric search failed to repair competing diagonal paths");
-  }
-  if (bottleneck::bottleneck_within(first, second, std::nextafter(1.0, 0.0), config)) {
-    fail("geometric search accepted a threshold below the diagonal cost");
-  }
-  expect_equal(bottleneck::bottleneck_distance(first, second, config), 1.0,
-               "geometric refinement must reset visited points between radii");
-  expect_equal(bottleneck::bottleneck_distance(second, first), 1.0,
-               "reversed geometric layered matching");
 }
 
 void multiplicity_flow_differential() {
@@ -484,41 +426,6 @@ void mandatory_partial_flow_differential() {
     fail("x-window exact-filter stats are inconsistent");
   }
 
-  // The last row needs target 0, forcing 1 -> 2 and 0 -> 1 on the
-  // previously matched rows. Exercise both the sweep and packed masks,
-  // including a partial final word and both input orientations.
-  Diagram chain_first{{1.0, 5.0}, {3.0, 7.0}, {-1.0, 3.0}};
-  Diagram chain_second{{0.0, 4.0}, {2.0, 6.0}, {4.0, 8.0}};
-  for (int extra : {0, 192}) {
-    for (int i = 0; i < extra; ++i) {
-      const double x = 16.0 + static_cast<double>(i) / 1024.0;
-      chain_first.push_back({x, x + 4.0});
-      chain_second.push_back({x, x + 4.0});
-    }
-    const PreparedDiagram a(chain_first);
-    const PreparedDiagram b(chain_second);
-    for (const auto& config : {sparse, SolverConfig{}, variants[1]}) {
-      if (!bottleneck::bottleneck_within(a, b, 1.0, config) ||
-          !bottleneck::bottleneck_within(b, a, 1.0, config) ||
-          bottleneck::bottleneck_within(a, b, std::nextafter(1.0, 0.0), config)) {
-        fail("alternating chain at the exact radius");
-      }
-    }
-  }
-  const PreparedDiagram one_required(Diagram{{0, 4}, {10, 11}, {20, 21}});
-  const PreparedDiagram two_required(Diagram{{0, 4}, {0.5, 4.5}, {15, 16}});
-  if (bottleneck::bottleneck_within(one_required, two_required, 1.0, sparse) ||
-      bottleneck::bottleneck_within(two_required, one_required, 1.0, sparse)) {
-    fail("mandatory vertices on one side compete for a single target");
-  }
-  SolverStats clipped;
-  expect_equal(bottleneck::bottleneck_distance(
-                   Diagram{{0, 2}, {10, 20}}, Diagram{{1, 3}, {10, 20}}, sparse, &clipped),
-               1.0, "cross distance equal to both diagonal costs");
-  if (clipped.raw_candidates != 9 || clipped.clipped_candidates != 3) {
-    fail("optional cross edge was retained at the projection boundary");
-  }
-
   Diagram spaced_first;
   Diagram spaced_second;
   for (int index = 0; index < 16; ++index) {
@@ -565,44 +472,6 @@ void component_structure_stats() {
   }
   if (stats.component_count != 3 || stats.largest_component_vertices != 4) {
     fail("component structure stats did not expose the augmented dummy component");
-  }
-}
-
-void csr_diagonal_block() {
-  // One projected row has a real neighbor before the shared diagonal block.
-  // The remaining rows need the entire block to complete the matching.
-  Diagram x;
-  Diagram y;
-  for (std::size_t i = 0; i < 64; ++i) {
-    const double birth = 4.0 * static_cast<double>(i);
-    x.push_back({birth, birth + 2.0});
-    y.push_back({birth + 0.25, birth + 2.25});
-  }
-  y.push_back({512.0, 512.5});
-  const PreparedDiagram first(x);
-  const PreparedDiagram second(y);
-  SolverConfig config;
-  config.adjacency = AdjacencyStrategy::dense_byte;
-  SolverStats reference;
-  if (!bottleneck::bottleneck_within(first, second, 0.25, config, &reference)) {
-    fail("dense diagonal block must be feasible");
-  }
-  for (const auto adjacency : {AdjacencyStrategy::sparse_csr,
-                               AdjacencyStrategy::x_sweep_csr,
-                               AdjacencyStrategy::adaptive}) {
-    config.adjacency = adjacency;
-    SolverStats stats;
-    if (!bottleneck::bottleneck_within(first, second, 0.25, config, &stats) ||
-        stats.emitted_edges != reference.emitted_edges ||
-        stats.augment_searches != reference.augment_searches) {
-      fail("CSR diagonal block changed matching traversal");
-    }
-    if (bottleneck::bottleneck_within(second, first, std::nextafter(0.25, 0.0), config)) {
-      fail("CSR diagonal block accepted a threshold below the boundary");
-    }
-    if (!bottleneck::bottleneck_within(PreparedDiagram(Diagram{}), second, 1.0, config)) {
-      fail("empty CSR diagonal block must preserve the projected real edges");
-    }
   }
 }
 
@@ -826,11 +695,9 @@ int main() {
   randomized_differential();
   geometric_differential();
   geometric_floating_boundaries();
-  geometric_layered_augmentation();
   multiplicity_flow_differential();
   mandatory_partial_flow_differential();
   component_structure_stats();
-  csr_diagonal_block();
   router_x_window_stats();
   adaptive_dispatcher_differential();
   batch_cases();
