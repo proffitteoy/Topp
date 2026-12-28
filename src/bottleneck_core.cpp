@@ -1424,8 +1424,10 @@ std::vector<double> candidates(const DistanceTable& table, CandidateStrategy str
                                                        : table.first_birth_order;
   const auto& second_indices = multiplicity_compressed ? table.second_representatives
                                                         : table.second_birth_order;
+  const bool sweep = strategy == CandidateStrategy::x_sweep_clipped &&
+                     !multiplicity_compressed;
   result.reserve(1 + first_indices.size() + second_indices.size() +
-                 first_indices.size() * second_indices.size());
+                 (sweep ? 0 : first_indices.size() * second_indices.size()));
   result.push_back(0.0);
   for (std::size_t index : first_indices) {
     result.push_back(table.first_diagonal[index]);
@@ -1434,8 +1436,7 @@ std::vector<double> candidates(const DistanceTable& table, CandidateStrategy str
     result.push_back(table.second_diagonal[index]);
   }
   std::uint64_t clipped = 0;
-  if (strategy == CandidateStrategy::x_sweep_clipped &&
-      !multiplicity_compressed) {
+  if (sweep) {
     const double upper_bound =
         (std::max)(table.first_max_diagonal, table.second_max_diagonal);
     const double window = detail::enclosing_radius(upper_bound);
@@ -1455,7 +1456,9 @@ std::vector<double> candidates(const DistanceTable& table, CandidateStrategy str
           ++stats->x_window_candidates;
         }
         const double value = table.cross_distance(first, second);
-        if (value <= upper_bound) {
+        // At this distance both endpoints can already use their projections
+        // unless at least one diagonal cost is strictly greater.
+        if (value < (std::max)(table.first_diagonal[first], table.second_diagonal[second])) {
           result.push_back(value);
           ++retained_cross;
         }
@@ -1929,8 +1932,14 @@ double finite_distance(const PreparedDiagram& first, const PreparedDiagram& seco
       first.finite_points().size() > second.finite_points().size()) {
     return finite_distance(second, first, config, stats);
   }
-  const DistanceTable table(first, second,
-                            geometric_matcher ? DistanceStrategy::recompute_soa : config.distance);
+  const bool windowed = config.threshold == ThresholdStrategy::adaptive &&
+                        threshold == ThresholdStrategy::quickselect &&
+                        config.matcher == MatcherStrategy::adaptive &&
+                        config.candidates == CandidateStrategy::sort_unique_clipped &&
+                        config.adjacency == AdjacencyStrategy::adaptive && use_x_sweep;
+  const DistanceTable table(first, second, geometric_matcher || windowed
+                                               ? DistanceStrategy::recompute_soa
+                                               : config.distance);
   if (!geometric_matcher &&
       (threshold == ThresholdStrategy::incremental ||
        threshold == ThresholdStrategy::incremental_blocked)) {
@@ -1941,7 +1950,8 @@ double finite_distance(const PreparedDiagram& first, const PreparedDiagram& seco
   const bool quickselect = threshold == ThresholdStrategy::quickselect;
   const bool multiplicity_compressed =
       config.matcher == MatcherStrategy::multiplicity_flow;
-  auto radii = candidates(table, config.candidates, !quickselect,
+  auto radii = candidates(table, windowed ? CandidateStrategy::x_sweep_clipped
+                                         : config.candidates, !quickselect,
                           multiplicity_compressed, stats);
 
   double lower_bound =

@@ -484,6 +484,14 @@ void mandatory_partial_flow_differential() {
     fail("x-window exact-filter stats are inconsistent");
   }
 
+  SolverStats clipped;
+  expect_equal(bottleneck::bottleneck_distance(
+                   Diagram{{0, 2}, {10, 20}}, Diagram{{1, 3}, {10, 20}}, sparse, &clipped),
+               1.0, "cross distance equal to both diagonal costs");
+  if (clipped.raw_candidates != 9 || clipped.clipped_candidates != 3) {
+    fail("optional cross edge was retained at the projection boundary");
+  }
+
   Diagram spaced_first;
   Diagram spaced_second;
   for (int index = 0; index < 16; ++index) {
