@@ -524,23 +524,49 @@ void for_each_candidate_column(const PreparedDiagram& first,
 void sweep_binary_candidates(const PreparedDiagram& first,
                              const PreparedDiagram& second,
                              WassersteinMetric metric, WassersteinStats* stats,
-                             CandidateRows& result) {
+                             CandidateRows& result, WeightedGraph* csr = nullptr) {
   const auto& first_u = first.finite_midpoints();
   const auto& first_v = first.finite_half_persistences();
   const auto& second_u = second.finite_midpoints();
   const auto& second_v = second.finite_half_persistences();
-  result.reset(first_u.size(), second_u.size());
+  if (csr != nullptr) {
+    csr->reset();
+    csr->kind = StoredGraphKind::csr;
+    csr->rows = first_u.size();
+    csr->columns = second_u.size();
+    csr->offsets.reserve(csr->rows + 1);
+    csr->offsets.push_back(0);
+  } else {
+    result.reset(first_u.size(), second_u.size());
+  }
   for (std::size_t row = 0; row < first_u.size(); ++row) {
     for_each_candidate_column(first, second, metric, row, false,
                               [&](std::size_t column) {
       if (stats != nullptr) {
         ++stats->candidate_pairs;
       }
-      result.add(row, column,
-                 rotated_saving(first_u[row], first_v[row], second_u[column],
-                                second_v[column], metric),
-                 stats);
+      const Weight saving = rotated_saving(first_u[row], first_v[row],
+                                           second_u[column], second_v[column], metric);
+      if (csr == nullptr) {
+        result.add(row, column, saving, stats);
+      } else if (saving > Weight{0}) {
+        csr->column_indices.push_back(static_cast<std::uint32_t>(column));
+        csr->weights.push_back(static_cast<double>(saving));
+      }
     });
+    if (csr != nullptr) {
+      if (stats != nullptr) {
+        const std::uint64_t degree = csr->weights.size() - csr->offsets.back();
+        stats->max_degree = (std::max)(stats->max_degree, degree);
+      }
+      csr->offsets.push_back(csr->weights.size());
+    }
+  }
+  if (csr != nullptr) {
+    csr->edge_count = csr->weights.size();
+    if (stats != nullptr) {
+      stats->positive_edges += csr->edge_count;
+    }
   }
 }
 
@@ -643,10 +669,10 @@ WassersteinCandidateStrategy adaptive_candidates(std::size_t pairs,
                         : WassersteinCandidateStrategy::dense_blocked;
 }
 
-// A wide search window need not contain positive edges. Before allocating a
-// dense graph, count only until enough actual edges guarantee the dense route.
+// Sampling selects the generator, not the storage. Stop once a dense matrix
+// is certain. Otherwise the exact count sizes both CSR arrays without growth.
 bool has_dense_graph(const PreparedDiagram& first, const PreparedDiagram& second,
-                     const WassersteinConfig& config) {
+                     const WassersteinConfig& config, std::size_t& positives) {
   const auto& x = first.finite_points();
   const auto& y = second.finite_points();
   const std::size_t pairs = x.size() * y.size();
@@ -657,7 +683,7 @@ bool has_dense_graph(const PreparedDiagram& first, const PreparedDiagram& second
   const auto& v = first.finite_half_persistences();
   const auto& other_u = second.finite_midpoints();
   const auto& other_v = second.finite_half_persistences();
-  std::size_t positives = 0;
+  positives = 0;
   for (std::size_t i = 0; i < x.size(); ++i) {
     for_each_candidate_column(first, second, config.metric, i, full_scan,
                               [&](std::size_t j) {
@@ -4030,11 +4056,14 @@ double wasserstein_distance_impl(const PreparedDiagram& first,
     const double window_density = possible_pairs <= 1024
         ? 1.0 : sampled_window_density(first, second, config.metric);
     resolved.candidates = adaptive_candidates(possible_pairs, window_density);
-    if (config.graph == WassersteinGraphStrategy::adaptive) {
-      direct = possible_pairs <= 1024 ||
-               (window_density >= dense_graph_density &&
-                has_dense_graph(first, second, resolved));
-    }
+  }
+  std::size_t positive_count = 0;
+  const bool sweep =
+      resolved.candidates == WassersteinCandidateStrategy::sweep_binary;
+  if (config.graph == WassersteinGraphStrategy::adaptive &&
+      (config.candidates == WassersteinCandidateStrategy::adaptive || sweep)) {
+    direct = possible_pairs <= 1024 ||
+             has_dense_graph(first, second, resolved, positive_count);
   }
   WeightedGraph local_graph;
   WeightedGraph& graph = workspace == nullptr ? local_graph : workspace->graph;
@@ -4047,7 +4076,18 @@ double wasserstein_distance_impl(const PreparedDiagram& first,
   CandidateRows& candidates =
       workspace == nullptr || !local_candidates.dense.empty()
           ? local_candidates : workspace->candidates;
-  generate_candidates(first, second, resolved, stats, candidates);
+  // The sweep emits complete rows in order. Append straight to the final CSR
+  // buffers and retain their capacity for subsequent targets in the batch.
+  const bool direct_csr = !direct && sweep &&
+      (config.graph == WassersteinGraphStrategy::adaptive ||
+       config.graph == WassersteinGraphStrategy::csr);
+  if (direct_csr) {
+    graph.column_indices.reserve(positive_count);
+    graph.weights.reserve(positive_count);
+    sweep_binary_candidates(first, second, config.metric, stats, candidates, &graph);
+  } else {
+    generate_candidates(first, second, resolved, stats, candidates);
+  }
   const auto candidate_stop = Clock::now();
   if (stats != nullptr) {
     stats->candidate_time_ns += elapsed_ns(candidate_start, candidate_stop);
@@ -4056,8 +4096,17 @@ double wasserstein_distance_impl(const PreparedDiagram& first,
   }
 
   const auto graph_start = Clock::now();
-  build_graph_into(candidates, config.graph, stats, &first, &second, config.metric,
-                   graph);
+  if (direct_csr) {
+    if (stats != nullptr) {
+      const std::uint64_t bytes = graph.offsets.size() * sizeof(std::size_t) +
+          graph.edge_count * (sizeof(std::uint32_t) + sizeof(double));
+      stats->graph_bytes += bytes;
+      stats->peak_graph_bytes = (std::max)(stats->peak_graph_bytes, bytes);
+    }
+  } else {
+    build_graph_into(candidates, config.graph, stats, &first, &second, config.metric,
+                     graph);
+  }
   const auto graph_stop = Clock::now();
   if (stats != nullptr) {
     stats->graph_time_ns += elapsed_ns(graph_start, graph_stop);
