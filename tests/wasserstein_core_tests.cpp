@@ -193,6 +193,17 @@ void deterministic_cases() {
   if (component_stats.component_count != 2 || component_stats.tiny_components != 2) {
     fail("component decomposition did not expose two tiny components");
   }
+  // Empty rows and columns surround a 2x2 component and a separate pair.
+  const Diagram sparse_x{{-20, -18}, {0, 2}, {10, 12}, {0.5, 2.5}};
+  const Diagram sparse_y{{30, 32}, {0.25, 2.25}, {10, 12}, {0, 2}, {40, 42}};
+  component_stats = {};
+  expect_near(bottleneck::wasserstein_distance(sparse_x, sparse_y, component_config,
+                                                &component_stats),
+              bottleneck::wasserstein_distance(sparse_x, sparse_y, w1_dense),
+              "interleaved components and isolated vertices");
+  if (component_stats.component_count != 2 || component_stats.largest_component != 4) {
+    fail("component traversal lost a reverse edge or included an isolated vertex");
+  }
 
   const WassersteinConfig certified_warm{
       WassersteinMetric::w1_linf,
@@ -717,7 +728,8 @@ void dense_sap_column_boundaries() {
       const PreparedDiagram y(second);
       const double expected = bottleneck::wasserstein_distance(x, y, reference);
       for (const auto matcher : {WassersteinMatcherStrategy::dense_sap,
-                                 WassersteinMatcherStrategy::dense_sap_row_reduction}) {
+                                 WassersteinMatcherStrategy::dense_sap_row_reduction,
+                                 WassersteinMatcherStrategy::adaptive}) {
         auto config = reference;
         config.matcher = matcher;
         const double actual = bottleneck::wasserstein_distance(x, y, workspace, config);
@@ -728,6 +740,9 @@ void dense_sap_column_boundaries() {
         }
       }
     };
+    // In a rectangle, shifting column costs could change the winning subset.
+    check({{-1.0, 1.0}}, {{-1.0, 1.0}, {-2.0, 2.0}});
+    check({{-1.0, 1.0}, {-2.0, 2.0}}, {{-1.0, 1.0}});
     for (std::size_t width : {31, 32, 33, 34, 35, 65}) {
       // Equal costs grow a tree that can exhaust every complete vector
       // before the last free column is found in the scalar tail.
@@ -741,8 +756,18 @@ void dense_sap_column_boundaries() {
       for (std::size_t i = 0; i < width; ++i) {
         second[i].death += static_cast<double>(i % 7) / 16.0;
       }
+      // Distinct points in a dense square, then an inactive column on each side.
+      Diagram square;
+      for (std::size_t i = 0; i < width; ++i) {
+        const double offset = static_cast<double>(i) / 256.0;
+        square.push_back({offset, 2.0 + offset});
+        second[i].birth += offset;
+      }
+      check(square, second);
       // An inactive column in the middle breaks contiguous addressing.
       second.insert(second.begin() + 5, Point{16.0, 17.0});
+      check(square, second);
+      check(second, square);
       check(first, second);
       check(second, first);
     }
