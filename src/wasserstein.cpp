@@ -459,6 +459,36 @@ void dense_avx2_candidates(const PreparedDiagram& first,
   dense_blocked_candidates(first, second, metric, stats, result);
 }
 
+template <class Function>
+void for_each_candidate_column(const PreparedDiagram& first,
+                               const PreparedDiagram& second,
+                               WassersteinMetric metric, std::size_t row,
+                               bool full_scan, Function&& function) {
+  if (full_scan) {
+    const std::size_t count = second.finite_points().size();
+    for (std::size_t column = 0; column < count; ++column) {
+      function(column);
+    }
+    return;
+  }
+  const auto& first_u = first.finite_midpoints();
+  const auto& first_v = first.finite_half_persistences();
+  const auto& sorted_second_u = second.sorted_finite_midpoints();
+  const auto& order = second.finite_midpoint_order();
+  const double radius =
+      metric == WassersteinMetric::w1_linf
+          ? 2.0 * first_v[row]
+          : std::sqrt(2.0 * first_v[row] *
+                      second.max_finite_half_persistence());
+  const auto begin = std::lower_bound(sorted_second_u.begin(), sorted_second_u.end(),
+                                      first_u[row] - radius);
+  const auto end = std::upper_bound(begin, sorted_second_u.end(),
+                                    first_u[row] + radius);
+  for (auto iterator = begin; iterator != end; ++iterator) {
+    function(order[static_cast<std::size_t>(iterator - sorted_second_u.begin())]);
+  }
+}
+
 void sweep_binary_candidates(const PreparedDiagram& first,
                              const PreparedDiagram& second,
                              WassersteinMetric metric, WassersteinStats* stats,
@@ -467,24 +497,10 @@ void sweep_binary_candidates(const PreparedDiagram& first,
   const auto& first_v = first.finite_half_persistences();
   const auto& second_u = second.finite_midpoints();
   const auto& second_v = second.finite_half_persistences();
-  const auto& sorted_u = second.sorted_finite_midpoints();
-  const auto& order = second.finite_midpoint_order();
   result.reset(first_u.size(), second_u.size());
-  const double maximum_second_v = second.max_finite_half_persistence();
-
   for (std::size_t row = 0; row < first_u.size(); ++row) {
-    const double radius =
-        metric == WassersteinMetric::w1_linf
-            ? 2.0 * first_v[row]
-            : std::sqrt(2.0 * first_v[row] * maximum_second_v);
-    const auto begin =
-        std::lower_bound(sorted_u.begin(), sorted_u.end(), first_u[row] - radius);
-    const auto end =
-        std::upper_bound(begin, sorted_u.end(), first_u[row] + radius);
-    for (auto iterator = begin; iterator != end; ++iterator) {
-      const std::size_t sorted_index =
-          static_cast<std::size_t>(iterator - sorted_u.begin());
-      const std::size_t column = order[sorted_index];
+    for_each_candidate_column(first, second, metric, row, false,
+                              [&](std::size_t column) {
       if (stats != nullptr) {
         ++stats->candidate_pairs;
       }
@@ -492,7 +508,7 @@ void sweep_binary_candidates(const PreparedDiagram& first,
                  rotated_saving(first_u[row], first_v[row], second_u[column],
                                 second_v[column], metric),
                  stats);
-    }
+    });
   }
 }
 
@@ -580,32 +596,26 @@ double sampled_window_density(const PreparedDiagram& first,
          static_cast<double>(sample_rows * sorted_second_u.size());
 }
 
+WassersteinCandidateStrategy adaptive_candidates(std::size_t pairs,
+                                                 double window_density) {
+  if (pairs <= 1024) {
+    return WassersteinCandidateStrategy::dense_scalar;
+  }
+  if (window_density < 0.75) {
+    return WassersteinCandidateStrategy::sweep_binary;
+  }
+  if (pairs >= 262144) {
+    return WassersteinCandidateStrategy::dense_parallel;
+  }
+  return cpu_has_avx2() ? WassersteinCandidateStrategy::dense_avx2
+                        : WassersteinCandidateStrategy::dense_blocked;
+}
+
 void generate_candidates(const PreparedDiagram& first,
                          const PreparedDiagram& second,
                          WassersteinConfig config, WassersteinStats* stats,
                          CandidateRows& result) {
-  WassersteinCandidateStrategy strategy = config.candidates;
-  if (strategy == WassersteinCandidateStrategy::adaptive) {
-    const std::size_t pairs =
-        first.finite_points().size() * second.finite_points().size();
-    if (pairs <= 1024) {
-      strategy = WassersteinCandidateStrategy::dense_scalar;
-    } else {
-      const double window_density =
-          sampled_window_density(first, second, config.metric);
-      if (window_density >= 0.75) {
-        if (pairs >= 262144) {
-          strategy = WassersteinCandidateStrategy::dense_parallel;
-        } else {
-          strategy = cpu_has_avx2() ? WassersteinCandidateStrategy::dense_avx2
-                                    : WassersteinCandidateStrategy::dense_blocked;
-        }
-      } else {
-        strategy = WassersteinCandidateStrategy::sweep_binary;
-      }
-    }
-  }
-  switch (strategy) {
+  switch (config.candidates) {
     case WassersteinCandidateStrategy::dense_scalar:
       dense_scalar_candidates(first, second, config.metric, stats, result);
       return;
@@ -2706,36 +2716,6 @@ void retain_top_edge(TopEdgeHeap& heap, std::size_t limit, Weight score,
   }
 }
 
-template <class Function>
-void for_each_pricing_candidate(const PreparedDiagram& first,
-                                const PreparedDiagram& second,
-                                WassersteinMetric metric, std::size_t row,
-                                bool full_scan, Function&& function) {
-  if (full_scan) {
-    for (std::size_t column = 0; column < second.finite_points().size();
-         ++column) {
-      function(column);
-    }
-    return;
-  }
-  const auto& first_u = first.finite_midpoints();
-  const auto& first_v = first.finite_half_persistences();
-  const auto& sorted_second_u = second.sorted_finite_midpoints();
-  const auto& order = second.finite_midpoint_order();
-  const double radius =
-      metric == WassersteinMetric::w1_linf
-          ? 2.0 * first_v[row]
-          : std::sqrt(2.0 * first_v[row] *
-                      second.max_finite_half_persistence());
-  const auto begin = std::lower_bound(sorted_second_u.begin(), sorted_second_u.end(),
-                                      first_u[row] - radius);
-  const auto end = std::upper_bound(begin, sorted_second_u.end(),
-                                    first_u[row] + radius);
-  for (auto iterator = begin; iterator != end; ++iterator) {
-    function(order[static_cast<std::size_t>(iterator - sorted_second_u.begin())]);
-  }
-}
-
 void topk_seed_candidates(const PreparedDiagram& first,
                           const PreparedDiagram& second,
                           WassersteinMetric metric, std::size_t requested_top_k,
@@ -2752,7 +2732,7 @@ void topk_seed_candidates(const PreparedDiagram& first,
   std::uint64_t positive_edges = 0;
   for (std::size_t row = 0; row < first_points.size(); ++row) {
     TopEdgeHeap heap;
-    for_each_pricing_candidate(first, second, metric, row, full_scan,
+    for_each_candidate_column(first, second, metric, row, full_scan,
                                [&](std::size_t column) {
       ++examined;
       const Weight saving = raw_saving(first_points[row], second_points[column],
@@ -3005,7 +2985,7 @@ PricingRoundResult price_and_add_edges(
           metric, first.finite_midpoints()[row], first_v[row],
           dual.row_potential[row], inspect, reusable_tree_stack);
     } else {
-      for_each_pricing_candidate(first, second, metric, row, full_scan,
+      for_each_candidate_column(first, second, metric, row, full_scan,
                                  inspect);
     }
     while (!heap.empty()) {
@@ -3939,7 +3919,13 @@ double wasserstein_distance_impl(const PreparedDiagram& first,
   CandidateRows local_candidates(rows, columns);
   CandidateRows& candidates =
       workspace == nullptr ? local_candidates : workspace->candidates;
-  generate_candidates(first, second, config, stats, candidates);
+  auto resolved = config;
+  if (config.candidates == WassersteinCandidateStrategy::adaptive) {
+    const double window_density = possible_pairs <= 1024
+        ? 1.0 : sampled_window_density(first, second, config.metric);
+    resolved.candidates = adaptive_candidates(possible_pairs, window_density);
+  }
+  generate_candidates(first, second, resolved, stats, candidates);
   const auto candidate_stop = Clock::now();
   if (stats != nullptr) {
     stats->candidate_time_ns += elapsed_ns(candidate_start, candidate_stop);
