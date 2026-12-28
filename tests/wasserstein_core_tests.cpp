@@ -726,7 +726,10 @@ void dense_sap_column_boundaries() {
     const auto check = [&](const Diagram& first, const Diagram& second) {
       const PreparedDiagram x(first);
       const PreparedDiagram y(second);
-      const double expected = bottleneck::wasserstein_distance(x, y, reference);
+      // Keep the Hungarian reference independent of the dense matrix layout.
+      auto csr = reference;
+      csr.graph = WassersteinGraphStrategy::csr;
+      const double expected = bottleneck::wasserstein_distance(x, y, csr);
       for (const auto matcher : {WassersteinMatcherStrategy::dense_sap,
                                  WassersteinMatcherStrategy::dense_sap_row_reduction,
                                  WassersteinMatcherStrategy::adaptive}) {
@@ -768,6 +771,11 @@ void dense_sap_column_boundaries() {
       second.insert(second.begin() + 5, Point{16.0, 17.0});
       check(square, second);
       check(second, square);
+      check(first, second);
+      check(second, first);
+      // Removing isolated vertices reverses the longer side. Both physical
+      // layouts must still follow the original active-index order.
+      first.insert(first.begin() + 4, 12, Point{-9.0, -8.0});
       check(first, second);
       check(second, first);
     }

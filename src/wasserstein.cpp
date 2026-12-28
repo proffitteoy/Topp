@@ -78,6 +78,13 @@ struct Edge {
   double saving = 0.0;
 };
 
+// SAP scans the longer side repeatedly. Keep that side contiguous without
+// swapping the input diagrams or changing the tie order of active vertices.
+std::size_t dense_index(std::size_t row, std::size_t column,
+                        std::size_t rows, std::size_t columns) {
+  return rows > columns ? column * rows + row : row * columns + column;
+}
+
 Weight raw_saving(const Point& first, const Point& second,
                   double first_half_persistence,
                   double second_half_persistence,
@@ -153,9 +160,8 @@ struct WeightedGraph {
   template <class Function>
   void for_each_edge(std::size_t row, Function&& function) const {
     if (kind == StoredGraphKind::dense) {
-      const std::size_t offset = row * columns;
       for (std::size_t column = 0; column < columns; ++column) {
-        const double saving = dense[offset + column];
+        const double saving = dense[dense_index(row, column, rows, columns)];
         if (saving > 0.0) {
           function(column, saving);
         }
@@ -685,7 +691,8 @@ void build_graph_into(const CandidateRows& candidates,
     graph.dense.assign(graph.rows * graph.columns, 0.0);
     for (std::size_t row = 0; row < graph.rows; ++row) {
       for (const Edge& edge : candidates.edges[row]) {
-        graph.dense[row * graph.columns + edge.column] = edge.saving;
+        graph.dense[dense_index(row, edge.column, graph.rows, graph.columns)] =
+            edge.saving;
       }
     }
     if (stats != nullptr) {
@@ -876,6 +883,41 @@ bool build_matching_dual(const WeightedGraph& graph,
                          SparseDualState& dual);
 
 ActiveVertices active_vertices(const WeightedGraph& graph) {
+  ActiveVertices result;
+  if (graph.kind == StoredGraphKind::dense) {
+    const bool tall = graph.rows > graph.columns;
+    auto& outer = tall ? result.columns : result.rows;
+    auto& inner = tall ? result.rows : result.columns;
+    const std::size_t height = (std::min)(graph.rows, graph.columns);
+    const std::size_t width = (std::max)(graph.rows, graph.columns);
+    outer.reserve(height);
+    inner.reserve(width);
+    std::vector<std::uint8_t> seen(width, 0);
+    std::size_t remaining = width;
+    for (std::size_t i = 0; i < height; ++i) {
+      const double* values = graph.dense.data() + i * width;
+      bool active = false;
+      for (std::size_t j = 0; j < width; ++j) {
+        if (values[j] > 0.0) {
+          active = true;
+          if (remaining == 0) {
+            break;  // All inner vertices are known. One edge proves this row.
+          }
+          remaining -= seen[j] == 0;
+          seen[j] = 1;
+        }
+      }
+      if (active) {
+        outer.push_back(i);
+      }
+    }
+    for (std::size_t j = 0; j < width; ++j) {
+      if (seen[j] != 0) {
+        inner.push_back(j);
+      }
+    }
+    return result;
+  }
   std::vector<bool> row_active(graph.rows, false);
   std::vector<bool> column_active(graph.columns, false);
   for (std::size_t row = 0; row < graph.rows; ++row) {
@@ -884,7 +926,6 @@ ActiveVertices active_vertices(const WeightedGraph& graph) {
       column_active[column] = true;
     });
   }
-  ActiveVertices result;
   for (std::size_t row = 0; row < graph.rows; ++row) {
     if (row_active[row]) {
       result.rows.push_back(row);
@@ -911,7 +952,7 @@ MatchingResult dense_assignment(const WeightedGraph& graph, bool compact,
   }
   const auto saving_at = [&](std::size_t row, std::size_t column) {
     return graph.kind == StoredGraphKind::dense
-               ? graph.dense[row * graph.columns + column]
+               ? graph.dense[dense_index(row, column, graph.rows, graph.columns)]
                : dense_lookup[row * graph.columns + column];
   };
   ActiveVertices active;
@@ -1022,14 +1063,14 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
     dense_lookup.assign(graph.rows * graph.columns, 0.0);
     for (std::size_t row = 0; row < graph.rows; ++row) {
       graph.for_each_edge(row, [&](std::size_t column, double saving) {
-        dense_lookup[row * graph.columns + column] = saving;
+        dense_lookup[dense_index(row, column, graph.rows, graph.columns)] = saving;
       });
     }
   }
   const auto& matrix =
       graph.kind == StoredGraphKind::dense ? graph.dense : dense_lookup;
   const auto saving_at = [&](std::size_t row, std::size_t column) {
-    return matrix[row * graph.columns + column];
+    return matrix[dense_index(row, column, graph.rows, graph.columns)];
   };
 
   ActiveVertices active;
@@ -1054,11 +1095,24 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
       transposed ? active.columns.size() : active.rows.size();
   const std::size_t long_count =
       transposed ? active.rows.size() : active.columns.size();
-  const auto local_saving = [&](std::size_t short_index,
-                                std::size_t long_index) {
-    return transposed
-               ? saving_at(active.rows[long_index], active.columns[short_index])
-               : saving_at(active.rows[short_index], active.columns[long_index]);
+  const auto& short_indices = transposed ? active.columns : active.rows;
+  const auto& long_indices = transposed ? active.rows : active.columns;
+  const std::size_t stride = (std::max)(graph.rows, graph.columns);
+  // Removing isolated vertices can reverse the orientation of the problem.
+  const bool contiguous = transposed == (graph.rows > graph.columns);
+  std::vector<std::size_t> row_offsets;
+  if (!contiguous) {
+    row_offsets.reserve(long_count);
+    for (std::size_t index : long_indices) {
+      row_offsets.push_back(index * stride);
+    }
+  }
+  const auto* positions = contiguous ? long_indices.data() : row_offsets.data();
+  const auto row_data = [&](std::size_t i) {
+    return matrix.data() + short_indices[i] * (contiguous ? stride : 1);
+  };
+  const auto local_saving = [&](std::size_t i, std::size_t j) {
+    return row_data(i)[positions[j]];
   };
 
   std::vector<Weight> local_short_potential;
@@ -1311,20 +1365,10 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
   }
 
 #if defined(BOTTLENECK_HAVE_WASSERSTEIN_AVX2)
-  // Reuse the original matrix. Only the transposed case needs new offsets.
+  // Gather only for holes in the long side or reversed active orientation.
   const std::size_t vector_count =
       long_count >= 32 && cpu_has_avx2() ? long_count - long_count % 4 : 0;
-  const std::size_t* offsets = nullptr;
-  std::vector<std::size_t> row_offsets;
-  if (vector_count != 0 && transposed) {
-    row_offsets.reserve(long_count);
-    for (std::size_t row : active.rows) {
-      row_offsets.push_back(row * graph.columns);
-    }
-    offsets = row_offsets.data();
-  } else if (long_count != graph.columns) {
-    offsets = active.columns.data();
-  }
+  const auto* offsets = contiguous && long_count == stride ? nullptr : positions;
 #endif
 
   for (std::size_t short_row = 1; short_row <= short_count; ++short_row) {
@@ -1342,6 +1386,7 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
       used[column] = 1;
       tree_columns.push_back(column);
       const std::size_t current_short = matched_short[column];
+      const double* savings = row_data(current_short - 1);
       // Apply the previous slack update on the next read. A column that
       // entered the tree no longer needs its slack during this augmentation.
       const Weight previous_delta = delta;
@@ -1350,11 +1395,8 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
       std::size_t candidate = 1;
 #if defined(BOTTLENECK_HAVE_WASSERSTEIN_AVX2)
       if (vector_count != 0) {
-        const std::size_t start =
-            transposed ? active.columns[current_short - 1]
-                       : active.rows[current_short - 1] * graph.columns;
         next_column = detail::relax_sap_avx2(
-            matrix.data() + start, offsets, vector_count, column,
+            savings, offsets, vector_count, column,
             short_potential[current_short], previous_delta, long_potential.data(),
             used.data(), minimum.data(), predecessor.data());
         if (next_column != 0) {
@@ -1370,8 +1412,7 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
         if (column != 0) {
           minimum[candidate] -= previous_delta;
         }
-        const Weight saving = static_cast<Weight>(
-            local_saving(current_short - 1, candidate - 1));
+        const Weight saving = static_cast<Weight>(savings[positions[candidate - 1]]);
         const Weight reduced = -saving - short_potential[current_short] -
                                long_potential[candidate];
         if (reduced < minimum[candidate]) {
