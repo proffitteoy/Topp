@@ -484,6 +484,12 @@ void mandatory_partial_flow_differential() {
     fail("x-window exact-filter stats are inconsistent");
   }
 
+  const PreparedDiagram one_required(Diagram{{0, 4}, {10, 11}, {20, 21}});
+  const PreparedDiagram two_required(Diagram{{0, 4}, {0.5, 4.5}, {15, 16}});
+  if (bottleneck::bottleneck_within(one_required, two_required, 1.0, sparse) ||
+      bottleneck::bottleneck_within(two_required, one_required, 1.0, sparse)) {
+    fail("mandatory vertices on one side compete for a single target");
+  }
   SolverStats clipped;
   expect_equal(bottleneck::bottleneck_distance(
                    Diagram{{0, 2}, {10, 20}}, Diagram{{1, 3}, {10, 20}}, sparse, &clipped),

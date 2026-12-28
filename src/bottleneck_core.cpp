@@ -66,6 +66,7 @@ struct DistanceTable {
         first_births(first_prepared.finite_births()), first_deaths(first_prepared.finite_deaths()),
         second_births(second_prepared.finite_births()), second_deaths(second_prepared.finite_deaths()),
         first_birth_order(first_prepared.finite_birth_order()),
+        first_sorted_births(first_prepared.sorted_finite_births()),
         second_sorted_births(second_prepared.sorted_finite_births()),
         second_birth_order(second_prepared.finite_birth_order()),
         strategy(strategy), first_diagonal(first_prepared.finite_diagonal_distances()),
@@ -139,6 +140,7 @@ struct DistanceTable {
   const std::vector<double>& second_births;
   const std::vector<double>& second_deaths;
   const std::vector<std::size_t>& first_birth_order;
+  const std::vector<double>& first_sorted_births;
   const std::vector<double>& second_sorted_births;
   const std::vector<std::size_t>& second_birth_order;
   DistanceStrategy strategy;
@@ -1172,89 +1174,110 @@ bool mandatory_flow_within(const DistanceTable& table, double threshold, SolverS
   return flow.max_flow(super_source, super_sink, stats) == required;
 }
 
+// A matching covering the mandatory left vertices and another covering the
+// mandatory right vertices are sufficient. Their union consists of alternating
+// paths and cycles. On each path choose the color covering the required ends:
+// opposite colors at the ends imply both ends are on the same side, so at
+// most one of them can be mandatory. Either color works on a cycle.
 bool mandatory_sparse_flow_within(const DistanceTable& table, double threshold,
-                                  SolverStats* stats) {
-  const std::size_t n = table.first.size();
-  const std::size_t m = table.second.size();
-  const int source = static_cast<int>(n + m);
-  const int sink = source + 1;
-  const int super_source = sink + 1;
-  const int super_sink = super_source + 1;
-  Dinic flow(static_cast<std::size_t>(super_sink + 1));
-  std::vector<int> demand(static_cast<std::size_t>(super_sink + 1), 0);
-  std::vector<std::uint8_t> first_mandatory(n, 0);
-  std::vector<std::uint8_t> second_mandatory(m, 0);
-
-  const auto add_bounded_edge = [&](int from, int to, int lower, int upper) {
-    flow.add_edge(from, to, upper - lower);
-    demand[static_cast<std::size_t>(from)] -= lower;
-    demand[static_cast<std::size_t>(to)] += lower;
-  };
-
-  std::size_t first_mandatory_count = 0;
-  for (std::size_t left = 0; left < n; ++left) {
-    first_mandatory[left] = static_cast<std::uint8_t>(
-        table.first_diagonal[left] > threshold);
-    first_mandatory_count += first_mandatory[left];
-    add_bounded_edge(source, static_cast<int>(left), first_mandatory[left], 1);
-  }
-  std::size_t second_mandatory_count = 0;
-  for (std::size_t right = 0; right < m; ++right) {
-    second_mandatory[right] = static_cast<std::uint8_t>(
-        table.second_diagonal[right] > threshold);
-    second_mandatory_count += second_mandatory[right];
-    add_bounded_edge(static_cast<int>(n + right), sink, second_mandatory[right], 1);
-  }
-  const std::size_t mandatory_count = first_mandatory_count + second_mandatory_count;
+                                  std::size_t left, std::size_t right,
+                                  SolverStats* stats, std::vector<int>& scratch) {
   if (stats != nullptr) {
-    stats->mandatory_vertices += mandatory_count;
+    stats->mandatory_vertices += left + right;
     stats->optional_pairs_pruned +=
-        static_cast<std::uint64_t>(n - first_mandatory_count) *
-        static_cast<std::uint64_t>(m - second_mandatory_count);
+        static_cast<std::uint64_t>(table.first.size() - left) * (table.second.size() - right);
   }
-  if (mandatory_count == 0) {
-    return true;
+  if (left > table.second.size() || right > table.first.size()) {
+    return false;
   }
 
+  // Search the unit-capacity residual graph lazily. Only target vertices need
+  // a predecessor: each occupied target has exactly one outgoing matched edge.
   const double window = detail::enclosing_radius(threshold);
-  for (std::size_t left = 0; left < n; ++left) {
-    const double birth = table.first_births[left];
-    const double lower = birth - window;
-    const double upper = birth + window;
-    auto begin = std::lower_bound(table.second_sorted_births.begin(),
-                                  table.second_sorted_births.end(), lower);
-    const auto end = std::upper_bound(begin, table.second_sorted_births.end(), upper);
-    for (; begin != end; ++begin) {
-      const std::size_t position = static_cast<std::size_t>(
-          begin - table.second_sorted_births.begin());
-      const std::size_t right = table.second_birth_order[position];
-      if (first_mandatory[left] == 0 && second_mandatory[right] == 0) {
+  const auto cover = [&](bool reverse) {
+    const auto& births = reverse ? table.second_births : table.first_births;
+    const auto& diagonal = reverse ? table.second_diagonal : table.first_diagonal;
+    const auto& sorted = reverse ? table.first_sorted_births : table.second_sorted_births;
+    const auto& order = reverse ? table.first_birth_order : table.second_birth_order;
+    constexpr int unseen = -2;
+    const std::size_t size = order.size();
+    scratch.resize(3 * size);
+    int* match = scratch.data();
+    int* parent = match + size;
+    int* queue = parent + size;
+    std::fill_n(match, size, unmatched);
+    std::fill_n(parent, size, unseen);
+    for (std::size_t start = 0; start < births.size(); ++start) {
+      if (diagonal[start] <= threshold) {
         continue;
       }
       if (stats != nullptr) {
-        ++stats->x_window_candidates;
-        ++stats->adjacency_checks;
+        ++stats->augment_searches;
       }
-      if (table.cross_distance(left, right) <= threshold) {
-        flow.add_edge(static_cast<int>(left), static_cast<int>(n + right), 1);
-        if (stats != nullptr) {
-          ++stats->capacity_edges;
+      std::size_t head = 0;
+      std::size_t tail = 0;
+      int previous = unmatched;
+      int free_target = unmatched;
+      for (;;) {
+        const std::size_t source =
+            previous == unmatched ? start : static_cast<std::size_t>(match[previous]);
+        const auto visit = [&](std::size_t target) {
+          if (stats != nullptr) {
+            ++stats->capacity_edges;
+            ++stats->emitted_edges;
+          }
+          parent[target] = previous;
+          queue[tail++] = static_cast<int>(target);
+          if (match[target] == unmatched) {
+            free_target = static_cast<int>(target);
+          }
+        };
+        const double birth = births[source];
+        auto it = std::lower_bound(sorted.begin(), sorted.end(), birth - window);
+        for (; it != sorted.end() && *it <= birth + window; ++it) {
+          const std::size_t target = order[static_cast<std::size_t>(it - sorted.begin())];
+          if (parent[target] != unseen) {
+            continue;
+          }
+          if (stats != nullptr) {
+            ++stats->x_window_candidates;
+            ++stats->adjacency_checks;
+          }
+          const double d = reverse ? table.cross_distance(target, source)
+                                   : table.cross_distance(source, target);
+          if (d <= threshold) {
+            visit(target);
+            if (free_target != unmatched) {
+              break;
+            }
+          }
         }
+        if (free_target != unmatched) {
+          break;
+        }
+        if (head == tail) {
+          return false;
+        }
+        previous = queue[head++];
+      }
+      for (int target = free_target; target != unmatched; target = parent[target]) {
+        const int from = parent[target];
+        match[target] = from == unmatched ? static_cast<int>(start) : match[from];
+      }
+      for (std::size_t i = 0; i < tail; ++i) {
+        parent[queue[i]] = unseen;
       }
     }
+    return true;
+  };
+  // A cover using every target already satisfies the other direction.
+  if (left == table.second.size()) {
+    return left == 0 || cover(false);
   }
-  flow.add_edge(sink, source, flow_capacity(n + m));
-
-  int required = 0;
-  for (int vertex = 0; vertex <= sink; ++vertex) {
-    if (demand[static_cast<std::size_t>(vertex)] > 0) {
-      flow.add_edge(super_source, vertex, demand[static_cast<std::size_t>(vertex)]);
-      required += demand[static_cast<std::size_t>(vertex)];
-    } else if (demand[static_cast<std::size_t>(vertex)] < 0) {
-      flow.add_edge(vertex, super_sink, -demand[static_cast<std::size_t>(vertex)]);
-    }
+  if (right == table.first.size()) {
+    return right == 0 || cover(true);
   }
-  return flow.max_flow(super_source, super_sink, stats) == required;
+  return (left == 0 || cover(false)) && (right == 0 || cover(true));
 }
 
 int flow_capacity(std::size_t value) {
@@ -1349,7 +1372,7 @@ double sampled_cross_density(const DistanceTable& table, double threshold, Solve
 }
 
 bool finite_within(const DistanceTable& table, double threshold, const SolverConfig& config,
-                    SolverStats* stats) {
+                    SolverStats* stats, std::vector<int>& scratch) {
   if (table.side_size() == 0) {
     return true;
   }
@@ -1360,40 +1383,34 @@ bool finite_within(const DistanceTable& table, double threshold, const SolverCon
     return false;
   }
   MatcherStrategy matcher = config.matcher;
-  if (matcher == MatcherStrategy::adaptive) {
-    const bool large = table.side_size() >= 384;
-    if (large) {
-      std::size_t optional_first = 0;
-      std::size_t optional_second = 0;
-      for (double diagonal : table.first_diagonal) {
-        optional_first += static_cast<std::size_t>(diagonal <= threshold);
-      }
-      for (double diagonal : table.second_diagonal) {
-        optional_second += static_cast<std::size_t>(diagonal <= threshold);
-      }
-      const double optional_pair_fraction =
-          table.first.empty() || table.second.empty()
-              ? 1.0
-              : (static_cast<double>(optional_first) *
-                 static_cast<double>(optional_second)) /
-                    (static_cast<double>(table.first.size()) *
-                     static_cast<double>(table.second.size()));
-      const double sampled_density = sampled_cross_density(table, threshold, stats);
-      matcher = sampled_density <= 0.03 || optional_pair_fraction >= 0.75
-                    ? MatcherStrategy::mandatory_sparse_flow
-                    : MatcherStrategy::reusable_greedy_kuhn;
-    } else {
-      matcher = MatcherStrategy::reusable_greedy_kuhn;
+  if (matcher == MatcherStrategy::mandatory_sparse_flow ||
+      (matcher == MatcherStrategy::adaptive && table.side_size() >= 384)) {
+    const auto required = [threshold](const std::vector<double>& diagonal) {
+      return static_cast<std::size_t>(std::count_if(
+          diagonal.begin(), diagonal.end(), [threshold](double d) { return d > threshold; }));
+    };
+    const std::size_t left = required(table.first_diagonal);
+    const std::size_t right = required(table.second_diagonal);
+    const double optional_pairs = static_cast<double>(table.first.size() - left) *
+                                  static_cast<double>(table.second.size() - right);
+    const double pairs = static_cast<double>(table.first.size()) *
+                         static_cast<double>(table.second.size());
+    const bool sparse = matcher == MatcherStrategy::mandatory_sparse_flow ||
+                        optional_pairs >= 0.75 * pairs ||
+                        sampled_cross_density(table, threshold, stats) <= 0.03;
+    if (sparse) {
+      return mandatory_sparse_flow_within(table, threshold, left, right, stats,
+                                          scratch);
     }
+  }
+  if (matcher == MatcherStrategy::adaptive) {
+    matcher = MatcherStrategy::reusable_greedy_kuhn;
   }
   if (matcher == MatcherStrategy::mandatory_flow) {
     return mandatory_flow_within(table, threshold, stats);
   }
   if (matcher == MatcherStrategy::multiplicity_flow) {
     return multiplicity_flow_within(table, threshold, stats);
-  }
-  if (matcher == MatcherStrategy::mandatory_sparse_flow) {
-    return mandatory_sparse_flow_within(table, threshold, stats);
   }
   ThresholdGraph graph(table, threshold, config.adjacency, stats);
   if (matcher == MatcherStrategy::hopcroft_karp ||
@@ -1953,6 +1970,7 @@ double finite_distance(const PreparedDiagram& first, const PreparedDiagram& seco
   auto radii = candidates(table, windowed ? CandidateStrategy::x_sweep_clipped
                                          : config.candidates, !quickselect,
                           multiplicity_compressed, stats);
+  std::vector<int> scratch;
 
   double lower_bound =
       std::fabs(table.first_max_diagonal - table.second_max_diagonal);
@@ -1964,7 +1982,7 @@ double finite_distance(const PreparedDiagram& first, const PreparedDiagram& seco
     }
     const double probe = std::nextafter(config.lower_bound_hint,
                                         -std::numeric_limits<double>::infinity());
-    if (!finite_within(table, probe, config, stats)) {
+    if (!finite_within(table, probe, config, stats, scratch)) {
       lower_bound = config.lower_bound_hint;
       if (stats != nullptr) {
         ++stats->lower_bound_hints_accepted;
@@ -1978,7 +1996,7 @@ double finite_distance(const PreparedDiagram& first, const PreparedDiagram& seco
     }
     return geometric_matcher
                ? detail::geometric_bottleneck_within(first, second, radii[index], stats)
-               : finite_within(table, radii[index], config, stats);
+               : finite_within(table, radii[index], config, stats, scratch);
   };
 
   if (quickselect) {
@@ -2002,7 +2020,7 @@ double finite_distance(const PreparedDiagram& first, const PreparedDiagram& seco
         }
         feasible = geometric_matcher
                        ? detail::geometric_bottleneck_within(first, second, pivot, stats)
-                       : finite_within(table, pivot, config, stats);
+                       : finite_within(table, pivot, config, stats, scratch);
       }
       if (feasible) {
         best = (std::min)(best, pivot);
@@ -2273,13 +2291,14 @@ bool bottleneck_within(const PreparedDiagram& first, const PreparedDiagram& seco
       distance == DistanceStrategy::dense_aos) {
     distance = DistanceStrategy::recompute_aos;
   }
+  std::vector<int> scratch;
   if (use_x_sweep &&
       first.finite_points().size() > second.finite_points().size()) {
     const DistanceTable table(second, first, distance);
-    return finite_within(table, threshold, config, stats);
+    return finite_within(table, threshold, config, stats, scratch);
   }
   const DistanceTable table(first, second, distance);
-  return finite_within(table, threshold, config, stats);
+  return finite_within(table, threshold, config, stats, scratch);
 }
 
 void bottleneck_distances(const PreparedDiagram& query,
