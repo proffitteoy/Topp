@@ -299,7 +299,10 @@ struct WassersteinWorkspace::Impl {
   std::vector<std::size_t> tree_columns;
   std::vector<std::uint8_t> used;
   std::vector<std::uint8_t> initially_matched;
+  std::vector<int> owner;
   std::vector<int> previous;
+  std::vector<double> matched_cost;
+  std::vector<double> incoming_cost;
   std::vector<std::pair<long double, int>> heap;
 };
 
@@ -1608,38 +1611,80 @@ MatchingResult sparse_shortest_augmenting_path(const WeightedGraph& graph,
     return include_all_vertices ? column_base + static_cast<int>(j) : column_map[j];
   };
 
-  std::vector<std::vector<ResidualEdge>> network(node_count);
-  for (std::size_t index = 0; index < active.rows.size(); ++index) {
-    add_residual_edge(network, source, row_base + static_cast<int>(index), 0);
-  }
-  for (std::size_t index = 0; index < active.columns.size(); ++index) {
-    add_residual_edge(network, column_base + static_cast<int>(index), sink, 0);
-  }
+  // A column has at most one matched edge. Read forward edges from the
+  // original graph and store only the occupied reverse arcs.
+  MatchingResult result(graph.rows);
+  auto& owner = workspace.owner;
+  auto& matched_cost = workspace.matched_cost;
+  auto& incoming_cost = workspace.incoming_cost;
   auto& potential = workspace.long_potential;
   auto& distance = workspace.minimum;
   auto& previous = workspace.previous;
   auto& heap = workspace.heap;
+  owner.assign(active.columns.size(), -1);
+  matched_cost.resize(active.columns.size());
+  incoming_cost.resize(active.columns.size());
   potential.assign(node_count, Weight{0});
   distance.resize(node_count);
   previous.resize(node_count);
   heap.reserve(active.columns.size());
-  for (std::size_t i = 0; i < active.rows.size(); ++i) {
-    graph.for_each_edge(active.rows[i], [&](std::size_t column, double saving) {
-      add_residual_edge(network, row_base + static_cast<int>(i),
-                        column_node(column), -static_cast<Weight>(saving));
+  for (std::size_t row : active.rows) {
+    graph.for_each_edge(row, [&](std::size_t column, double saving) {
       Weight& value = potential[column_node(column)];
       value = (std::min)(value, -static_cast<Weight>(saving));
     });
   }
   potential[sink] = *std::min_element(potential.begin() + column_base, potential.end());
 
-  Weight total_saving = 0;
-  std::vector<int> previous_edge(node_count);
   while (true) {
     std::fill(distance.begin(), distance.end(), std::numeric_limits<Weight>::infinity());
     distance[source] = 0;
     heap.clear();
-    heap.emplace_back(0, source);
+    bool finite = true;
+    const auto relax = [&](int node, int target, Weight cost, bool enqueue) {
+      const Weight reduced = cost + potential[node] - potential[target];
+      if (!std::isfinite(reduced)) {
+        finite = false;
+        return false;
+      }
+      const Weight next = distance[node] + (std::max)(Weight{0}, reduced);
+      if (distance[target] <= next) {
+        return false;
+      }
+      distance[target] = next;
+      previous[target] = node;
+      if (enqueue) {
+        heap.emplace_back(next, target);
+        std::push_heap(heap.begin(), heap.end(), std::greater<>{});
+      }
+      return true;
+    };
+    const auto scan_row = [&](int node, bool enqueue) {
+      const std::size_t row = active.rows[node - row_base];
+      const int matched = result.row_to_column[row];
+      graph.for_each_edge(row, [&](std::size_t column, double saving) {
+        const int target = column_node(column);
+        if (static_cast<int>(column) != matched &&
+            relax(node, target, -static_cast<Weight>(saving), enqueue)) {
+          incoming_cost[target - column_base] = saving;
+        }
+      });
+    };
+    // Free rows have always been free and still have zero potential. Settle
+    // them in index order, then heapify each reachable column just once.
+    for (int i = row_base; i < column_base; ++i) {
+      if (result.row_to_column[active.rows[i - row_base]] < 0) {
+        distance[i] = 0;
+        previous[i] = source;
+        scan_row(i, false);
+      }
+    }
+    for (int j = column_base; j < sink; ++j) {
+      if (std::isfinite(distance[j])) {
+        heap.emplace_back(distance[j], j);
+      }
+    }
+    std::make_heap(heap.begin(), heap.end(), std::greater<>{});
     while (!heap.empty() && heap.front().first <= distance[sink]) {
       std::pop_heap(heap.begin(), heap.end(), std::greater<>{});
       const auto [queued_distance, node] = heap.back();
@@ -1647,36 +1692,22 @@ MatchingResult sparse_shortest_augmenting_path(const WeightedGraph& graph,
       if (queued_distance != distance[node]) {
         continue;
       }
-      for (std::size_t edge_index = 0; edge_index < network[node].size(); ++edge_index) {
-        const ResidualEdge& edge = network[node][edge_index];
-        if (edge.capacity == 0) {
-          continue;
+      if (node < column_base) {
+        scan_row(node, true);
+      } else {
+        const int j = node - column_base;
+        if (owner[j] < 0) {
+          relax(node, sink, 0, false);
+        } else {
+          relax(node, owner[j], matched_cost[j], true);
         }
-        // Feasible primal-dual potentials make every reduced cost non-negative.
-        // Clamp a negative zero caused by double rounding on MSVC; a materially
-        // invalid potential falls back to the dense exact solver below.
-        const Weight raw_reduced =
-            edge.cost + potential[static_cast<std::size_t>(node)] -
-            potential[static_cast<std::size_t>(edge.destination)];
-        if (!std::isfinite(raw_reduced)) {
-          if (stats != nullptr) {
-            ++stats->sparse_fallbacks;
-          }
-          return dense_assignment(graph, true, stats);
-        }
-        const Weight reduced = (std::max)(Weight{0}, raw_reduced);
-        const Weight candidate =
-            distance[static_cast<std::size_t>(node)] + reduced;
-        if (distance[static_cast<std::size_t>(edge.destination)] <= candidate) {
-          continue;
-        }
-        distance[static_cast<std::size_t>(edge.destination)] = candidate;
-        previous[static_cast<std::size_t>(edge.destination)] = node;
-        previous_edge[static_cast<std::size_t>(edge.destination)] =
-            static_cast<int>(edge_index);
-        heap.emplace_back(candidate, edge.destination);
-        std::push_heap(heap.begin(), heap.end(), std::greater<>{});
       }
+    }
+    if (!finite) {
+      if (stats != nullptr) {
+        ++stats->sparse_fallbacks;
+      }
+      return dense_assignment(graph, true, stats);
     }
     if (!std::isfinite(distance[sink])) {
       break;
@@ -1690,32 +1721,19 @@ MatchingResult sparse_shortest_augmenting_path(const WeightedGraph& graph,
     for (std::size_t node = 0; node < node_count; ++node) {
       potential[node] += (std::min)(distance[node], distance[sink]);
     }
-    for (int node = sink; node != source;
-         node = previous[static_cast<std::size_t>(node)]) {
-      const int parent = previous[static_cast<std::size_t>(node)];
-      const int edge_index = previous_edge[static_cast<std::size_t>(node)];
-      ResidualEdge& edge = network[parent][static_cast<std::size_t>(edge_index)];
-      --edge.capacity;
-      ++network[node][static_cast<std::size_t>(edge.reverse)].capacity;
+    // Every other step on the augmenting path is a new row-to-column edge.
+    for (int node = previous[sink]; node != source;) {
+      const int j = node - column_base;
+      const int parent = previous[node];
+      owner[j] = parent;
+      matched_cost[j] = incoming_cost[j];
+      result.row_to_column[active.rows[parent - row_base]] =
+          static_cast<int>(active.columns[j]);
+      node = previous[parent];
     }
-    total_saving -= path_cost;
+    result.saving -= path_cost;
     if (stats != nullptr) {
       ++stats->augmentations;
-    }
-  }
-  MatchingResult result(graph.rows);
-  result.saving = total_saving;
-  for (std::size_t local_row = 0; local_row < active.rows.size(); ++local_row) {
-    const int row_node = row_base + static_cast<int>(local_row);
-    for (const ResidualEdge& edge : network[static_cast<std::size_t>(row_node)]) {
-      if (edge.destination >= column_base && edge.destination < sink &&
-          edge.capacity == 0) {
-        const std::size_t local_column =
-            static_cast<std::size_t>(edge.destination - column_base);
-        result.row_to_column[active.rows[local_row]] =
-            static_cast<int>(active.columns[local_column]);
-        break;
-      }
     }
   }
   if (dual != nullptr) {
