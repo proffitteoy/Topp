@@ -484,6 +484,41 @@ void mandatory_partial_flow_differential() {
     fail("x-window exact-filter stats are inconsistent");
   }
 
+  // The last row needs target 0, forcing 1 -> 2 and 0 -> 1 on the
+  // previously matched rows. Exercise both the sweep and packed masks,
+  // including a partial final word and both input orientations.
+  Diagram chain_first{{1.0, 5.0}, {3.0, 7.0}, {-1.0, 3.0}};
+  Diagram chain_second{{0.0, 4.0}, {2.0, 6.0}, {4.0, 8.0}};
+  for (int extra : {0, 192}) {
+    for (int i = 0; i < extra; ++i) {
+      const double x = 16.0 + static_cast<double>(i) / 1024.0;
+      chain_first.push_back({x, x + 4.0});
+      chain_second.push_back({x, x + 4.0});
+    }
+    const PreparedDiagram a(chain_first);
+    const PreparedDiagram b(chain_second);
+    for (const auto& config : {sparse, SolverConfig{}, variants[1]}) {
+      if (!bottleneck::bottleneck_within(a, b, 1.0, config) ||
+          !bottleneck::bottleneck_within(b, a, 1.0, config) ||
+          bottleneck::bottleneck_within(a, b, std::nextafter(1.0, 0.0), config)) {
+        fail("alternating chain at the exact radius");
+      }
+    }
+  }
+  const PreparedDiagram one_required(Diagram{{0, 4}, {10, 11}, {20, 21}});
+  const PreparedDiagram two_required(Diagram{{0, 4}, {0.5, 4.5}, {15, 16}});
+  if (bottleneck::bottleneck_within(one_required, two_required, 1.0, sparse) ||
+      bottleneck::bottleneck_within(two_required, one_required, 1.0, sparse)) {
+    fail("mandatory vertices on one side compete for a single target");
+  }
+  SolverStats clipped;
+  expect_equal(bottleneck::bottleneck_distance(
+                   Diagram{{0, 2}, {10, 20}}, Diagram{{1, 3}, {10, 20}}, sparse, &clipped),
+               1.0, "cross distance equal to both diagonal costs");
+  if (clipped.raw_candidates != 9 || clipped.clipped_candidates != 3) {
+    fail("optional cross edge was retained at the projection boundary");
+  }
+
   Diagram spaced_first;
   Diagram spaced_second;
   for (int index = 0; index < 16; ++index) {
