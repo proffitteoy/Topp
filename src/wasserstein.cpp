@@ -643,6 +643,37 @@ WassersteinCandidateStrategy adaptive_candidates(std::size_t pairs,
                         : WassersteinCandidateStrategy::dense_blocked;
 }
 
+// A wide search window need not contain positive edges. Before allocating a
+// dense graph, count only until enough actual edges guarantee the dense route.
+bool has_dense_graph(const PreparedDiagram& first, const PreparedDiagram& second,
+                     const WassersteinConfig& config) {
+  const auto& x = first.finite_points();
+  const auto& y = second.finite_points();
+  const std::size_t pairs = x.size() * y.size();
+  const bool raw = config.candidates == WassersteinCandidateStrategy::dense_parallel;
+  const bool full_scan =
+      config.candidates != WassersteinCandidateStrategy::sweep_binary;
+  const auto& u = first.finite_midpoints();
+  const auto& v = first.finite_half_persistences();
+  const auto& other_u = second.finite_midpoints();
+  const auto& other_v = second.finite_half_persistences();
+  std::size_t positives = 0;
+  for (std::size_t i = 0; i < x.size(); ++i) {
+    for_each_candidate_column(first, second, config.metric, i, full_scan,
+                              [&](std::size_t j) {
+      const Weight saving = raw
+          ? raw_saving(x[i], y[j], v[i], other_v[j], config.metric)
+          : rotated_saving(u[i], v[i], other_u[j], other_v[j], config.metric);
+      positives += saving > Weight{0};
+    });
+    if (static_cast<double>(positives) / static_cast<double>(pairs) >=
+        dense_graph_density) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void generate_candidates(const PreparedDiagram& first,
                          const PreparedDiagram& second,
                          WassersteinConfig config, WassersteinStats* stats,
@@ -3994,11 +4025,16 @@ double wasserstein_distance_impl(const PreparedDiagram& first,
   }
   const auto candidate_start = Clock::now();
   auto resolved = config;
-  const bool direct = config.graph == WassersteinGraphStrategy::dense_matrix;
+  bool direct = config.graph == WassersteinGraphStrategy::dense_matrix;
   if (config.candidates == WassersteinCandidateStrategy::adaptive) {
     const double window_density = possible_pairs <= 1024
         ? 1.0 : sampled_window_density(first, second, config.metric);
     resolved.candidates = adaptive_candidates(possible_pairs, window_density);
+    if (config.graph == WassersteinGraphStrategy::adaptive) {
+      direct = possible_pairs <= 1024 ||
+               (window_density >= dense_graph_density &&
+                has_dense_graph(first, second, resolved));
+    }
   }
   WeightedGraph local_graph;
   WeightedGraph& graph = workspace == nullptr ? local_graph : workspace->graph;

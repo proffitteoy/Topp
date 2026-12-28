@@ -828,6 +828,15 @@ void dense_graph_workspace() {
     };
     check(first, second, true);
     check(second, first, true);
+    // All four sampled windows are wide but only four rows have positive
+    // savings. A window estimate alone must not force a dense allocation.
+    Diagram sparse = first;
+    for (std::size_t i = 0; i < sparse.size(); ++i) {
+      if (i % 24 != 0) {
+        sparse[i] = {8.0, 9.0};
+      }
+    }
+    check(sparse, second, false);
     // Retain a dense graph, with holes where the previous call had edges.
     Diagram holes = first;
     for (std::size_t i = 1; i < holes.size(); i += 3) {
