@@ -299,6 +299,8 @@ struct WassersteinWorkspace::Impl {
   std::vector<std::size_t> tree_columns;
   std::vector<std::uint8_t> used;
   std::vector<std::uint8_t> initially_matched;
+  std::vector<int> previous;
+  std::vector<std::pair<long double, int>> heap;
 };
 
 namespace {
@@ -1590,64 +1592,59 @@ MatchingResult sparse_shortest_augmenting_path(const WeightedGraph& graph,
   if (active.rows.empty() || active.columns.empty()) {
     return MatchingResult(graph.rows);
   }
-  std::vector<int> row_map(graph.rows, -1);
-  std::vector<int> column_map(graph.columns, -1);
-  for (std::size_t index = 0; index < active.rows.size(); ++index) {
-    row_map[active.rows[index]] = static_cast<int>(index);
-  }
-  for (std::size_t index = 0; index < active.columns.size(); ++index) {
-    column_map[active.columns[index]] = static_cast<int>(index);
-  }
   const int source = 0;
   const int row_base = 1;
   const int column_base = row_base + static_cast<int>(active.rows.size());
   const int sink = column_base + static_cast<int>(active.columns.size());
-  std::vector<std::vector<ResidualEdge>> network(static_cast<std::size_t>(sink + 1));
+  const std::size_t node_count = static_cast<std::size_t>(sink + 1);
+  std::vector<int> column_map;
+  if (!include_all_vertices) {
+    column_map.resize(graph.columns);
+    for (std::size_t j = 0; j < active.columns.size(); ++j) {
+      column_map[active.columns[j]] = column_base + static_cast<int>(j);
+    }
+  }
+  const auto column_node = [&](std::size_t j) {
+    return include_all_vertices ? column_base + static_cast<int>(j) : column_map[j];
+  };
+
+  std::vector<std::vector<ResidualEdge>> network(node_count);
   for (std::size_t index = 0; index < active.rows.size(); ++index) {
     add_residual_edge(network, source, row_base + static_cast<int>(index), 0);
   }
   for (std::size_t index = 0; index < active.columns.size(); ++index) {
     add_residual_edge(network, column_base + static_cast<int>(index), sink, 0);
   }
-  for (std::size_t row : active.rows) {
-    graph.for_each_edge(row, [&](std::size_t column, double saving) {
-      add_residual_edge(network, row_base + row_map[row],
-                        column_base + column_map[column], -static_cast<Weight>(saving));
+  auto& potential = workspace.long_potential;
+  auto& distance = workspace.minimum;
+  auto& previous = workspace.previous;
+  auto& heap = workspace.heap;
+  potential.assign(node_count, Weight{0});
+  distance.resize(node_count);
+  previous.resize(node_count);
+  heap.reserve(active.columns.size());
+  for (std::size_t i = 0; i < active.rows.size(); ++i) {
+    graph.for_each_edge(active.rows[i], [&](std::size_t column, double saving) {
+      add_residual_edge(network, row_base + static_cast<int>(i),
+                        column_node(column), -static_cast<Weight>(saving));
+      Weight& value = potential[column_node(column)];
+      value = (std::min)(value, -static_cast<Weight>(saving));
     });
   }
+  potential[sink] = *std::min_element(potential.begin() + column_base, potential.end());
 
   Weight total_saving = 0;
-  const std::size_t node_count = network.size();
-  std::vector<Weight> potential(node_count, Weight{0});
-  Weight minimum_column_potential = Weight{0};
-  for (std::size_t column = 0; column < active.columns.size(); ++column) {
-    Weight maximum_saving = Weight{0};
-    const int column_node = column_base + static_cast<int>(column);
-    for (const ResidualEdge& reverse_edge : network[column_node]) {
-      if (reverse_edge.destination >= row_base &&
-          reverse_edge.destination < column_base) {
-        maximum_saving = (std::max)(maximum_saving, reverse_edge.cost);
-      }
-    }
-    potential[static_cast<std::size_t>(column_node)] = -maximum_saving;
-    minimum_column_potential =
-        (std::min)(minimum_column_potential, -maximum_saving);
-  }
-  potential[static_cast<std::size_t>(sink)] = minimum_column_potential;
-
+  std::vector<int> previous_edge(node_count);
   while (true) {
-    std::vector<Weight> distance(node_count,
-                                 std::numeric_limits<Weight>::infinity());
-    std::vector<int> previous_node(node_count, -1);
-    std::vector<int> previous_edge(node_count, -1);
-    using QueueItem = std::pair<Weight, int>;
-    std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<>> queue;
+    std::fill(distance.begin(), distance.end(), std::numeric_limits<Weight>::infinity());
     distance[source] = 0;
-    queue.push({0, source});
-    while (!queue.empty()) {
-      const auto [queued_distance, node] = queue.top();
-      queue.pop();
-      if (queued_distance != distance[static_cast<std::size_t>(node)]) {
+    heap.clear();
+    heap.emplace_back(0, source);
+    while (!heap.empty() && heap.front().first <= distance[sink]) {
+      std::pop_heap(heap.begin(), heap.end(), std::greater<>{});
+      const auto [queued_distance, node] = heap.back();
+      heap.pop_back();
+      if (queued_distance != distance[node]) {
         continue;
       }
       for (std::size_t edge_index = 0; edge_index < network[node].size(); ++edge_index) {
@@ -1674,34 +1671,28 @@ MatchingResult sparse_shortest_augmenting_path(const WeightedGraph& graph,
           continue;
         }
         distance[static_cast<std::size_t>(edge.destination)] = candidate;
-        previous_node[static_cast<std::size_t>(edge.destination)] = node;
+        previous[static_cast<std::size_t>(edge.destination)] = node;
         previous_edge[static_cast<std::size_t>(edge.destination)] =
             static_cast<int>(edge_index);
-        queue.push({candidate, edge.destination});
+        heap.emplace_back(candidate, edge.destination);
+        std::push_heap(heap.begin(), heap.end(), std::greater<>{});
       }
     }
-    if (previous_node[static_cast<std::size_t>(sink)] < 0) {
+    if (!std::isfinite(distance[sink])) {
       break;
     }
-    const Weight path_cost = distance[static_cast<std::size_t>(sink)] -
-                             potential[static_cast<std::size_t>(source)] +
-                             potential[static_cast<std::size_t>(sink)];
+    const Weight path_cost = distance[sink] - potential[source] + potential[sink];
     if (path_cost >= Weight{0}) {
-      for (std::size_t node = 0; node < node_count; ++node) {
-        if (std::isfinite(distance[node])) {
-          potential[node] += distance[node];
-        }
-      }
       break;
     }
+    // Capping all labels at the settled sink distance preserves the triangle
+    // inequalities for nonnegative reduced costs, including arcs out of sink.
     for (std::size_t node = 0; node < node_count; ++node) {
-      if (std::isfinite(distance[node])) {
-        potential[node] += distance[node];
-      }
+      potential[node] += (std::min)(distance[node], distance[sink]);
     }
     for (int node = sink; node != source;
-         node = previous_node[static_cast<std::size_t>(node)]) {
-      const int parent = previous_node[static_cast<std::size_t>(node)];
+         node = previous[static_cast<std::size_t>(node)]) {
+      const int parent = previous[static_cast<std::size_t>(node)];
       const int edge_index = previous_edge[static_cast<std::size_t>(node)];
       ResidualEdge& edge = network[parent][static_cast<std::size_t>(edge_index)];
       --edge.capacity;
