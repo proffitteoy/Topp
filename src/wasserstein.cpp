@@ -47,6 +47,7 @@ using Weight = long double;
 
 constexpr std::size_t dense_block_size = 32;
 constexpr std::size_t tiny_component_limit = 8;
+constexpr double dense_graph_density = 0.15;
 
 std::uint64_t elapsed_ns(Clock::time_point start, Clock::time_point stop) {
   return static_cast<std::uint64_t>(
@@ -97,11 +98,26 @@ struct CandidateRows {
   void reset(std::size_t row_count, std::size_t column_count) {
     rows = row_count;
     columns = column_count;
-    edges.resize(row_count);
-    for (auto& row : edges) {
-      row.clear();
+    if (dense.empty()) {
+      edges.resize(row_count);
+      for (auto& row : edges) {
+        row.clear();
+      }
+    } else {
+      degrees.assign(row_count, 0);
     }
     edge_count = 0;
+  }
+
+  // Parallel generators own disjoint rows. Keep the shared counts outside
+  // this operation and reduce them once the workers have joined.
+  void store(std::size_t row, std::size_t column, double saving) {
+    if (!dense.empty()) {
+      dense[dense_index(row, column, rows, columns)] = saving;
+      ++degrees[row];
+    } else {
+      edges[row].push_back({static_cast<std::uint32_t>(column), saving});
+    }
   }
 
   void add(std::size_t row, std::size_t column, Weight saving,
@@ -109,8 +125,7 @@ struct CandidateRows {
     if (saving <= Weight{0}) {
       return;
     }
-    edges[row].push_back(
-        {static_cast<std::uint32_t>(column), static_cast<double>(saving)});
+    store(row, column, static_cast<double>(saving));
     ++edge_count;
     if (stats != nullptr) {
       ++stats->positive_edges;
@@ -120,6 +135,8 @@ struct CandidateRows {
   std::size_t rows;
   std::size_t columns;
   std::vector<std::vector<Edge>> edges;
+  std::span<double> dense;
+  std::vector<std::size_t> degrees;
   std::size_t edge_count = 0;
 };
 
@@ -369,17 +386,26 @@ void dense_parallel_candidates(const PreparedDiagram& first,
     workers.emplace_back([&, worker, begin, end] {
       std::size_t candidates = 0;
       std::size_t positives = 0;
-      for (std::size_t row = begin; row < end; ++row) {
-        auto& edges = result.edges[row];
+      const auto visit = [&](std::size_t row, std::size_t column) {
+        ++candidates;
+        const Weight saving =
+            raw_saving(first_points[row], second_points[column], first_v[row],
+                       second_v[column], metric);
+        if (saving > Weight{0}) {
+          result.store(row, column, static_cast<double>(saving));
+          ++positives;
+        }
+      };
+      if (!result.dense.empty() && first_points.size() > second_points.size()) {
         for (std::size_t column = 0; column < second_points.size(); ++column) {
-          ++candidates;
-          const Weight saving =
-              raw_saving(first_points[row], second_points[column], first_v[row],
-                         second_v[column], metric);
-          if (saving > Weight{0}) {
-            edges.push_back({static_cast<std::uint32_t>(column),
-                             static_cast<double>(saving)});
-            ++positives;
+          for (std::size_t row = begin; row < end; ++row) {
+            visit(row, column);
+          }
+        }
+      } else {
+        for (std::size_t row = begin; row < end; ++row) {
+          for (std::size_t column = 0; column < second_points.size(); ++column) {
+            visit(row, column);
           }
         }
       }
@@ -669,30 +695,40 @@ void build_graph_into(const CandidateRows& candidates,
       stats->max_degree =
           (std::max)(stats->max_degree, static_cast<std::uint64_t>(row.size()));
     }
+    for (std::size_t degree : candidates.degrees) {
+      stats->max_degree =
+          (std::max)(stats->max_degree, static_cast<std::uint64_t>(degree));
+    }
   }
   WassersteinGraphStrategy strategy = requested;
   const double density = candidates.rows == 0 || candidates.columns == 0
                              ? 0.0
                              : static_cast<double>(candidates.edge_count) /
                                    static_cast<double>(candidates.rows * candidates.columns);
-  if (strategy == WassersteinGraphStrategy::adaptive) {
+  if (!candidates.dense.empty()) {
+    strategy = WassersteinGraphStrategy::dense_matrix;
+  } else if (strategy == WassersteinGraphStrategy::adaptive) {
     strategy = candidates.rows * candidates.columns <= 1024 ||
-                       density >= 0.15
+                       density >= dense_graph_density
                    ? WassersteinGraphStrategy::dense_matrix
                    : WassersteinGraphStrategy::csr;
   }
 
-  graph.reset();
+  if (candidates.dense.empty()) {
+    graph.reset();
+  }
   graph.rows = candidates.rows;
   graph.columns = candidates.columns;
   graph.edge_count = candidates.edge_count;
   if (strategy == WassersteinGraphStrategy::dense_matrix) {
     graph.kind = StoredGraphKind::dense;
-    graph.dense.assign(graph.rows * graph.columns, 0.0);
-    for (std::size_t row = 0; row < graph.rows; ++row) {
-      for (const Edge& edge : candidates.edges[row]) {
-        graph.dense[dense_index(row, edge.column, graph.rows, graph.columns)] =
-            edge.saving;
+    if (candidates.dense.empty()) {
+      graph.dense.assign(graph.rows * graph.columns, 0.0);
+      for (std::size_t row = 0; row < graph.rows; ++row) {
+        for (const Edge& edge : candidates.edges[row]) {
+          graph.dense[dense_index(row, edge.column, graph.rows, graph.columns)] =
+              edge.saving;
+        }
       }
     }
     if (stats != nullptr) {
@@ -3399,7 +3435,7 @@ MatchingResult solve_graph(const WeightedGraph& graph,
   WassersteinMatcherStrategy strategy = requested;
   if (strategy == WassersteinMatcherStrategy::adaptive) {
     const bool use_dense =
-        (std::max)(graph.rows, graph.columns) <= 24 || density >= 0.15;
+        (std::max)(graph.rows, graph.columns) <= 24 || density >= dense_graph_density;
     if (!use_dense) {
       strategy = WassersteinMatcherStrategy::sparse_sap;
     } else if (metric == WassersteinMetric::w1_linf &&
@@ -3909,7 +3945,7 @@ double wasserstein_distance_impl(const PreparedDiagram& first,
           WassersteinCandidateStrategy::topk_pricing_sweep_dynamic ||
       config.candidates == WassersteinCandidateStrategy::
                                topk_pricing_sweep_dynamic_batched) {
-    CandidateRows local_candidates(rows, columns);
+    CandidateRows local_candidates(0, 0);
     CandidateRows& candidates =
         workspace == nullptr ? local_candidates : workspace->candidates;
     WeightedGraph local_graph;
@@ -3957,15 +3993,24 @@ double wasserstein_distance_impl(const PreparedDiagram& first,
     return distance_from_matching(first, second, config.metric, essential, matching);
   }
   const auto candidate_start = Clock::now();
-  CandidateRows local_candidates(rows, columns);
-  CandidateRows& candidates =
-      workspace == nullptr ? local_candidates : workspace->candidates;
   auto resolved = config;
+  const bool direct = config.graph == WassersteinGraphStrategy::dense_matrix;
   if (config.candidates == WassersteinCandidateStrategy::adaptive) {
     const double window_density = possible_pairs <= 1024
         ? 1.0 : sampled_window_density(first, second, config.metric);
     resolved.candidates = adaptive_candidates(possible_pairs, window_density);
   }
+  WeightedGraph local_graph;
+  WeightedGraph& graph = workspace == nullptr ? local_graph : workspace->graph;
+  CandidateRows local_candidates(0, 0);
+  if (direct && possible_pairs != 0) {
+    graph.reset();
+    graph.dense.resize(possible_pairs);
+    local_candidates.dense = graph.dense;
+  }
+  CandidateRows& candidates =
+      workspace == nullptr || !local_candidates.dense.empty()
+          ? local_candidates : workspace->candidates;
   generate_candidates(first, second, resolved, stats, candidates);
   const auto candidate_stop = Clock::now();
   if (stats != nullptr) {
@@ -3975,8 +4020,6 @@ double wasserstein_distance_impl(const PreparedDiagram& first,
   }
 
   const auto graph_start = Clock::now();
-  WeightedGraph local_graph;
-  WeightedGraph& graph = workspace == nullptr ? local_graph : workspace->graph;
   build_graph_into(candidates, config.graph, stats, &first, &second, config.metric,
                    graph);
   const auto graph_stop = Clock::now();
@@ -3990,7 +4033,7 @@ double wasserstein_distance_impl(const PreparedDiagram& first,
                                ? 0.0
                                : static_cast<double>(graph.edge_count) /
                                      static_cast<double>(possible_pairs);
-    if (density >= 0.15) {
+    if (density >= dense_graph_density) {
       component_strategy = WassersteinComponentStrategy::none;
     }
   }

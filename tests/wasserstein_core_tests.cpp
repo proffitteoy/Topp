@@ -782,6 +782,62 @@ void dense_sap_column_boundaries() {
   }
 }
 
+void dense_graph_workspace() {
+  bottleneck::WassersteinWorkspace workspace;
+  Diagram first;
+  Diagram second;
+  for (int i = 0; i < 96; ++i) {
+    const double shift = i / 256.0;
+    first.push_back({shift, shift + 2.0});
+    if (i < 65) {
+      second.push_back({shift, shift + 1.5});
+    }
+  }
+  for (const auto metric : {WassersteinMetric::w1_linf, WassersteinMetric::w2_l2}) {
+    const auto check = [&](const Diagram& x, const Diagram& y, bool dense) {
+      const PreparedDiagram a(x);
+      const PreparedDiagram b(y);
+      WassersteinConfig config{metric};
+      config.duplicates = WassersteinDuplicateStrategy::none;
+      auto reference = config;
+      reference.candidates = WassersteinCandidateStrategy::dense_scalar;
+      reference.graph = WassersteinGraphStrategy::csr;
+      reference.matcher = WassersteinMatcherStrategy::dense_hungarian;
+      reference.components = WassersteinComponentStrategy::none;
+      bottleneck::WassersteinStats expected_stats;
+      const double expected = bottleneck::wasserstein_distance(a, b, reference,
+                                                                &expected_stats);
+      for (auto strategy : {WassersteinCandidateStrategy::adaptive,
+                            WassersteinCandidateStrategy::dense_parallel}) {
+        config.candidates = strategy;
+        config.graph = dense && strategy == WassersteinCandidateStrategy::dense_parallel
+                           ? WassersteinGraphStrategy::dense_matrix
+                           : WassersteinGraphStrategy::adaptive;
+        bottleneck::WassersteinStats stats;
+        const double value = bottleneck::wasserstein_distance(a, b, workspace,
+                                                              config, &stats);
+        const auto bytes = dense ? x.size() * y.size() * sizeof(double)
+                                 : expected_stats.graph_bytes;
+        if (value != expected || stats.graph_bytes != bytes ||
+            stats.positive_edges != expected_stats.positive_edges ||
+            stats.max_degree != expected_stats.max_degree ||
+            stats.pruned_pairs + stats.positive_edges != x.size() * y.size()) {
+          fail("dense matrix workspace or candidate statistics");
+        }
+      }
+    };
+    check(first, second, true);
+    check(second, first, true);
+    // Retain a dense graph, with holes where the previous call had edges.
+    Diagram holes = first;
+    for (std::size_t i = 1; i < holes.size(); i += 3) {
+      holes[i] = {8.0, 9.0};
+    }
+    check(holes, second, true);
+    check(second, holes, true);
+  }
+}
+
 void near_identical_dense_w2_regression() {
   Diagram first;
   Diagram second;
@@ -897,6 +953,7 @@ int main() {
   std::cout << "variant differential passed\n" << std::flush;
   rectangular_dense_sap_differential();
   dense_sap_column_boundaries();
+  dense_graph_workspace();
   std::cout << "rectangular dense SAP differential passed\n" << std::flush;
   near_identical_dense_w2_regression();
   std::cout << "near-identical dense W2 regression passed\n" << std::flush;
