@@ -29,6 +29,11 @@ void fill_w1_savings_avx2(double first_u, double first_v, const double* second_u
 void fill_w2_savings_avx2(double first_u, double first_v, const double* second_u,
                           const double* second_v, std::size_t size,
                           double* output) noexcept;
+std::size_t relax_sap_avx2(const double* savings, const std::size_t* offsets,
+                           std::size_t count, std::size_t column,
+                           long double row_potential, long double previous_delta,
+                           const long double* potentials, const std::uint8_t* used,
+                           long double* minimum, std::size_t* predecessor) noexcept;
 }  // namespace bottleneck::detail
 #endif
 
@@ -259,6 +264,7 @@ struct WassersteinWorkspace::Impl {
   std::vector<long double> minimum;
   std::vector<std::size_t> matched_short;
   std::vector<std::size_t> predecessor;
+  std::vector<std::size_t> tree_columns;
   std::vector<std::uint8_t> used;
   std::vector<std::uint8_t> initially_matched;
 };
@@ -1019,10 +1025,10 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
       });
     }
   }
+  const auto& matrix =
+      graph.kind == StoredGraphKind::dense ? graph.dense : dense_lookup;
   const auto saving_at = [&](std::size_t row, std::size_t column) {
-    return graph.kind == StoredGraphKind::dense
-               ? graph.dense[row * graph.columns + column]
-               : dense_lookup[row * graph.columns + column];
+    return matrix[row * graph.columns + column];
   };
 
   ActiveVertices active;
@@ -1059,6 +1065,7 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
   std::vector<Weight> local_minimum;
   std::vector<std::size_t> local_matched_short;
   std::vector<std::size_t> local_predecessor;
+  std::vector<std::size_t> local_tree_columns;
   std::vector<std::uint8_t> local_used;
   std::vector<std::uint8_t> local_initially_matched;
   auto& short_potential =
@@ -1070,6 +1077,8 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
       workspace == nullptr ? local_matched_short : workspace->matched_short;
   auto& predecessor =
       workspace == nullptr ? local_predecessor : workspace->predecessor;
+  auto& tree_columns =
+      workspace == nullptr ? local_tree_columns : workspace->tree_columns;
   auto& used = workspace == nullptr ? local_used : workspace->used;
   auto& initially_matched = workspace == nullptr
                                 ? local_initially_matched
@@ -1079,6 +1088,7 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
   minimum.resize(long_count + 1);
   matched_short.assign(long_count + 1, 0);
   predecessor.resize(long_count + 1);
+  tree_columns.reserve(short_count);
   used.resize(long_count + 1);
   initially_matched.assign(short_count + 1, std::uint8_t{0});
 
@@ -1283,23 +1293,65 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
     }
   }
 
+#if defined(BOTTLENECK_HAVE_WASSERSTEIN_AVX2)
+  // Reuse the original matrix. Only the transposed case needs new offsets.
+  const std::size_t vector_count =
+      long_count >= 32 && cpu_has_avx2() ? long_count - long_count % 4 : 0;
+  const std::size_t* offsets = nullptr;
+  std::vector<std::size_t> row_offsets;
+  if (vector_count != 0 && transposed) {
+    row_offsets.reserve(long_count);
+    for (std::size_t row : active.rows) {
+      row_offsets.push_back(row * graph.columns);
+    }
+    offsets = row_offsets.data();
+  } else if (long_count != graph.columns) {
+    offsets = active.columns.data();
+  }
+#endif
+
   for (std::size_t short_row = 1; short_row <= short_count; ++short_row) {
     if (initially_matched[short_row] != 0) {
       continue;
     }
     matched_short[0] = short_row;
     std::size_t column = 0;
+    Weight delta = 0;
+    tree_columns.clear();
     std::fill(minimum.begin(), minimum.end(),
               std::numeric_limits<Weight>::infinity());
     std::fill(used.begin(), used.end(), std::uint8_t{0});
     do {
       used[column] = 1;
+      tree_columns.push_back(column);
       const std::size_t current_short = matched_short[column];
-      Weight delta = std::numeric_limits<Weight>::infinity();
+      // Apply the previous slack update on the next read. A column that
+      // entered the tree no longer needs its slack during this augmentation.
+      const Weight previous_delta = delta;
+      delta = std::numeric_limits<Weight>::infinity();
       std::size_t next_column = 0;
-      for (std::size_t candidate = 1; candidate <= long_count; ++candidate) {
+      std::size_t candidate = 1;
+#if defined(BOTTLENECK_HAVE_WASSERSTEIN_AVX2)
+      if (vector_count != 0) {
+        const std::size_t start =
+            transposed ? active.columns[current_short - 1]
+                       : active.rows[current_short - 1] * graph.columns;
+        next_column = detail::relax_sap_avx2(
+            matrix.data() + start, offsets, vector_count, column,
+            short_potential[current_short], previous_delta, long_potential.data(),
+            used.data(), minimum.data(), predecessor.data());
+        if (next_column != 0) {
+          delta = minimum[next_column];
+        }
+        candidate += vector_count;
+      }
+#endif
+      for (; candidate <= long_count; ++candidate) {
         if (used[candidate] != 0) {
           continue;
+        }
+        if (column != 0) {
+          minimum[candidate] -= previous_delta;
         }
         const Weight saving = static_cast<Weight>(
             local_saving(current_short - 1, candidate - 1));
@@ -1314,13 +1366,9 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
           next_column = candidate;
         }
       }
-      for (std::size_t candidate = 0; candidate <= long_count; ++candidate) {
-        if (used[candidate] != 0) {
-          short_potential[matched_short[candidate]] += delta;
-          long_potential[candidate] -= delta;
-        } else {
-          minimum[candidate] -= delta;
-        }
+      for (std::size_t visited : tree_columns) {
+        short_potential[matched_short[visited]] += delta;
+        long_potential[visited] -= delta;
       }
       column = next_column;
     } while (matched_short[column] != 0);

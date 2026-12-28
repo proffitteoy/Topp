@@ -702,6 +702,53 @@ void rectangular_dense_sap_differential() {
   }
 }
 
+void dense_sap_column_boundaries() {
+  bottleneck::WassersteinWorkspace workspace;
+  for (WassersteinMetric metric :
+       {WassersteinMetric::w1_linf, WassersteinMetric::w2_l2}) {
+    const WassersteinConfig reference{
+        metric, WassersteinCandidateStrategy::dense_scalar,
+        WassersteinGraphStrategy::dense_matrix,
+        WassersteinMatcherStrategy::dense_hungarian,
+        WassersteinComponentStrategy::none, WassersteinWarmStart::none,
+        WassersteinDuplicateStrategy::none};
+    const auto check = [&](const Diagram& first, const Diagram& second) {
+      const PreparedDiagram x(first);
+      const PreparedDiagram y(second);
+      const double expected = bottleneck::wasserstein_distance(x, y, reference);
+      for (const auto matcher : {WassersteinMatcherStrategy::dense_sap,
+                                 WassersteinMatcherStrategy::dense_sap_row_reduction}) {
+        auto config = reference;
+        config.matcher = matcher;
+        const double actual = bottleneck::wasserstein_distance(x, y, workspace, config);
+        // All costs are dyadic and small, so even the final square roots agree.
+        if (actual != expected) {
+          fail("dense SAP column boundary " + std::to_string(first.size()) +
+               "x" + std::to_string(second.size()));
+        }
+      }
+    };
+    for (std::size_t width : {31, 32, 33, 34, 35, 65}) {
+      // Equal costs grow a tree that can exhaust every complete vector
+      // before the last free column is found in the scalar tail.
+      Diagram first(width, {0.0, 2.0});
+      Diagram second(width, {0.25, 2.25});
+      check(first, second);
+      first.resize(width - 3);
+      for (std::size_t i = 0; i < first.size(); ++i) {
+        first[i].birth = static_cast<double>(i % 5) / 16.0;
+      }
+      for (std::size_t i = 0; i < width; ++i) {
+        second[i].death += static_cast<double>(i % 7) / 16.0;
+      }
+      // An inactive column in the middle breaks contiguous addressing.
+      second.insert(second.begin() + 5, Point{16.0, 17.0});
+      check(first, second);
+      check(second, first);
+    }
+  }
+}
+
 void near_identical_dense_w2_regression() {
   Diagram first;
   Diagram second;
@@ -816,6 +863,7 @@ int main() {
   variant_differential();
   std::cout << "variant differential passed\n" << std::flush;
   rectangular_dense_sap_differential();
+  dense_sap_column_boundaries();
   std::cout << "rectangular dense SAP differential passed\n" << std::flush;
   near_identical_dense_w2_regression();
   std::cout << "near-identical dense W2 regression passed\n" << std::flush;

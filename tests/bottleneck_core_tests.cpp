@@ -475,6 +475,44 @@ void component_structure_stats() {
   }
 }
 
+void csr_diagonal_block() {
+  // One projected row has a real neighbor before the shared diagonal block.
+  // The remaining rows need the entire block to complete the matching.
+  Diagram x;
+  Diagram y;
+  for (std::size_t i = 0; i < 64; ++i) {
+    const double birth = 4.0 * static_cast<double>(i);
+    x.push_back({birth, birth + 2.0});
+    y.push_back({birth + 0.25, birth + 2.25});
+  }
+  y.push_back({512.0, 512.5});
+  const PreparedDiagram first(x);
+  const PreparedDiagram second(y);
+  SolverConfig config;
+  config.adjacency = AdjacencyStrategy::dense_byte;
+  SolverStats reference;
+  if (!bottleneck::bottleneck_within(first, second, 0.25, config, &reference)) {
+    fail("dense diagonal block must be feasible");
+  }
+  for (const auto adjacency : {AdjacencyStrategy::sparse_csr,
+                               AdjacencyStrategy::x_sweep_csr,
+                               AdjacencyStrategy::adaptive}) {
+    config.adjacency = adjacency;
+    SolverStats stats;
+    if (!bottleneck::bottleneck_within(first, second, 0.25, config, &stats) ||
+        stats.emitted_edges != reference.emitted_edges ||
+        stats.augment_searches != reference.augment_searches) {
+      fail("CSR diagonal block changed matching traversal");
+    }
+    if (bottleneck::bottleneck_within(second, first, std::nextafter(0.25, 0.0), config)) {
+      fail("CSR diagonal block accepted a threshold below the boundary");
+    }
+    if (!bottleneck::bottleneck_within(PreparedDiagram(Diagram{}), second, 1.0, config)) {
+      fail("empty CSR diagonal block must preserve the projected real edges");
+    }
+  }
+}
+
 void router_x_window_stats() {
   Diagram first;
   Diagram second;
@@ -698,6 +736,7 @@ int main() {
   multiplicity_flow_differential();
   mandatory_partial_flow_differential();
   component_structure_stats();
+  csr_diagonal_block();
   router_x_window_stats();
   adaptive_dispatcher_differential();
   batch_cases();
