@@ -12,6 +12,7 @@
 #include <numeric>
 #include <optional>
 #include <queue>
+#include <span>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -29,6 +30,11 @@ void fill_w1_savings_avx2(double first_u, double first_v, const double* second_u
 void fill_w2_savings_avx2(double first_u, double first_v, const double* second_u,
                           const double* second_v, std::size_t size,
                           double* output) noexcept;
+std::size_t relax_sap_avx2(const double* savings, const std::size_t* offsets,
+                           std::size_t count, std::size_t column,
+                           long double row_potential, long double previous_delta,
+                           const long double* potentials, const std::uint8_t* used,
+                           long double* minimum, std::size_t* predecessor) noexcept;
 }  // namespace bottleneck::detail
 #endif
 
@@ -259,6 +265,7 @@ struct WassersteinWorkspace::Impl {
   std::vector<long double> minimum;
   std::vector<std::size_t> matched_short;
   std::vector<std::size_t> predecessor;
+  std::vector<std::size_t> tree_columns;
   std::vector<std::uint8_t> used;
   std::vector<std::uint8_t> initially_matched;
 };
@@ -835,17 +842,6 @@ void build_graph_into(const CandidateRows& candidates,
   }
 }
 
-WeightedGraph build_graph(const CandidateRows& candidates,
-                          WassersteinGraphStrategy requested,
-                          WassersteinStats* stats,
-                          const PreparedDiagram* first = nullptr,
-                          const PreparedDiagram* second = nullptr,
-                          WassersteinMetric metric = WassersteinMetric::w1_linf) {
-  WeightedGraph graph;
-  build_graph_into(candidates, requested, stats, first, second, metric, graph);
-  return graph;
-}
-
 struct ActiveVertices {
   std::vector<std::size_t> rows;
   std::vector<std::size_t> columns;
@@ -1009,7 +1005,8 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
                                      WassersteinStats* stats,
                                      WassersteinWorkspace::Impl* workspace,
                                      bool row_reduction,
-                                     bool jv_reduction = false) {
+                                     bool jv_reduction = false,
+                                     std::span<const double> w2_columns = {}) {
   std::vector<double> dense_lookup;
   if (graph.kind != StoredGraphKind::dense) {
     dense_lookup.assign(graph.rows * graph.columns, 0.0);
@@ -1019,10 +1016,10 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
       });
     }
   }
+  const auto& matrix =
+      graph.kind == StoredGraphKind::dense ? graph.dense : dense_lookup;
   const auto saving_at = [&](std::size_t row, std::size_t column) {
-    return graph.kind == StoredGraphKind::dense
-               ? graph.dense[row * graph.columns + column]
-               : dense_lookup[row * graph.columns + column];
+    return matrix[row * graph.columns + column];
   };
 
   ActiveVertices active;
@@ -1059,6 +1056,7 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
   std::vector<Weight> local_minimum;
   std::vector<std::size_t> local_matched_short;
   std::vector<std::size_t> local_predecessor;
+  std::vector<std::size_t> local_tree_columns;
   std::vector<std::uint8_t> local_used;
   std::vector<std::uint8_t> local_initially_matched;
   auto& short_potential =
@@ -1070,6 +1068,8 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
       workspace == nullptr ? local_matched_short : workspace->matched_short;
   auto& predecessor =
       workspace == nullptr ? local_predecessor : workspace->predecessor;
+  auto& tree_columns =
+      workspace == nullptr ? local_tree_columns : workspace->tree_columns;
   auto& used = workspace == nullptr ? local_used : workspace->used;
   auto& initially_matched = workspace == nullptr
                                 ? local_initially_matched
@@ -1079,8 +1079,25 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
   minimum.resize(long_count + 1);
   matched_short.assign(long_count + 1, 0);
   predecessor.resize(long_count + 1);
+  tree_columns.reserve(short_count);
   used.resize(long_count + 1);
   initially_matched.assign(short_count + 1, std::uint8_t{0});
+
+  // In a square assignment every column is used, so its initial price
+  // shifts all complete assignments by the same amount. Adding back the
+  // diagonal cost makes the first W2 search favor nearby points. Bound
+  // the shift by an actual saving to avoid magnifying disparate scales.
+  if (!w2_columns.empty() && short_count == long_count) {
+    for (std::size_t j = 0; j < long_count; ++j) {
+      const Weight diagonal = diagonal_power(
+          w2_columns[active.columns[j]], WassersteinMetric::w2_l2);
+      Weight best = 0;
+      for (std::size_t i = 0; i < short_count && best < diagonal; ++i) {
+        best = (std::max)(best, static_cast<Weight>(local_saving(i, j)));
+      }
+      long_potential[j + 1] = -(std::min)(best, diagonal);
+    }
+  }
 
   if (jv_reduction) {
     std::vector<std::size_t> row_column(short_count + 1, 0);
@@ -1283,23 +1300,65 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
     }
   }
 
+#if defined(BOTTLENECK_HAVE_WASSERSTEIN_AVX2)
+  // Reuse the original matrix. Only the transposed case needs new offsets.
+  const std::size_t vector_count =
+      long_count >= 32 && cpu_has_avx2() ? long_count - long_count % 4 : 0;
+  const std::size_t* offsets = nullptr;
+  std::vector<std::size_t> row_offsets;
+  if (vector_count != 0 && transposed) {
+    row_offsets.reserve(long_count);
+    for (std::size_t row : active.rows) {
+      row_offsets.push_back(row * graph.columns);
+    }
+    offsets = row_offsets.data();
+  } else if (long_count != graph.columns) {
+    offsets = active.columns.data();
+  }
+#endif
+
   for (std::size_t short_row = 1; short_row <= short_count; ++short_row) {
     if (initially_matched[short_row] != 0) {
       continue;
     }
     matched_short[0] = short_row;
     std::size_t column = 0;
+    Weight delta = 0;
+    tree_columns.clear();
     std::fill(minimum.begin(), minimum.end(),
               std::numeric_limits<Weight>::infinity());
     std::fill(used.begin(), used.end(), std::uint8_t{0});
     do {
       used[column] = 1;
+      tree_columns.push_back(column);
       const std::size_t current_short = matched_short[column];
-      Weight delta = std::numeric_limits<Weight>::infinity();
+      // Apply the previous slack update on the next read. A column that
+      // entered the tree no longer needs its slack during this augmentation.
+      const Weight previous_delta = delta;
+      delta = std::numeric_limits<Weight>::infinity();
       std::size_t next_column = 0;
-      for (std::size_t candidate = 1; candidate <= long_count; ++candidate) {
+      std::size_t candidate = 1;
+#if defined(BOTTLENECK_HAVE_WASSERSTEIN_AVX2)
+      if (vector_count != 0) {
+        const std::size_t start =
+            transposed ? active.columns[current_short - 1]
+                       : active.rows[current_short - 1] * graph.columns;
+        next_column = detail::relax_sap_avx2(
+            matrix.data() + start, offsets, vector_count, column,
+            short_potential[current_short], previous_delta, long_potential.data(),
+            used.data(), minimum.data(), predecessor.data());
+        if (next_column != 0) {
+          delta = minimum[next_column];
+        }
+        candidate += vector_count;
+      }
+#endif
+      for (; candidate <= long_count; ++candidate) {
         if (used[candidate] != 0) {
           continue;
+        }
+        if (column != 0) {
+          minimum[candidate] -= previous_delta;
         }
         const Weight saving = static_cast<Weight>(
             local_saving(current_short - 1, candidate - 1));
@@ -1314,13 +1373,9 @@ MatchingResult dense_rectangular_sap(const WeightedGraph& graph, bool compact,
           next_column = candidate;
         }
       }
-      for (std::size_t candidate = 0; candidate <= long_count; ++candidate) {
-        if (used[candidate] != 0) {
-          short_potential[matched_short[candidate]] += delta;
-          long_potential[candidate] -= delta;
-        } else {
-          minimum[candidate] -= delta;
-        }
+      for (std::size_t visited : tree_columns) {
+        short_potential[matched_short[visited]] += delta;
+        long_potential[visited] -= delta;
       }
       column = next_column;
     } while (matched_short[column] != 0);
@@ -3309,7 +3364,8 @@ MatchingResult solve_graph(const WeightedGraph& graph,
                            WassersteinWarmStart warm_start,
                            WassersteinMetric metric,
                            WassersteinStats* stats,
-                           WassersteinWorkspace::Impl* workspace = nullptr) {
+                           WassersteinWorkspace::Impl* workspace = nullptr,
+                           std::span<const double> w2_columns = {}) {
   const double density = graph.rows == 0 || graph.columns == 0
                              ? 0.0
                              : static_cast<double>(graph.edge_count) /
@@ -3336,7 +3392,8 @@ MatchingResult solve_graph(const WeightedGraph& graph,
     case WassersteinMatcherStrategy::dense_hungarian:
       return dense_assignment(graph, false, stats);
     case WassersteinMatcherStrategy::dense_sap:
-      return dense_rectangular_sap(graph, true, stats, workspace, false);
+      return dense_rectangular_sap(graph, true, stats, workspace, false, false,
+                                   w2_columns);
     case WassersteinMatcherStrategy::dense_sap_row_reduction:
       return dense_rectangular_sap(graph, true, stats, workspace, true);
     case WassersteinMatcherStrategy::dense_sap_jv_reduction:
@@ -3358,45 +3415,48 @@ struct Component {
 
 std::vector<Component> graph_components(const WeightedGraph& graph,
                                         WassersteinStats* stats) {
-  std::vector<std::vector<std::size_t>> reverse(graph.columns);
+  // Store the transpose contiguously. Backward insertion leaves the offsets
+  // at the start of each column and preserves ascending source row order.
+  std::vector<std::size_t> offsets(graph.columns + 1, 0);
+  std::vector<std::uint8_t> visited_rows(graph.rows, 1);
   for (std::size_t row = 0; row < graph.rows; ++row) {
     graph.for_each_edge(row, [&](std::size_t column, double) {
-      reverse[column].push_back(row);
+      ++offsets[column];
+      visited_rows[row] = 0;
     });
   }
-  std::vector<bool> visited_rows(graph.rows, false);
-  std::vector<bool> visited_columns(graph.columns, false);
+  std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+  std::vector<std::size_t> reverse(offsets.back());
+  for (std::size_t row = graph.rows; row > 0; --row) {
+    graph.for_each_edge(row - 1, [&](std::size_t column, double) {
+      reverse[--offsets[column]] = row - 1;
+    });
+  }
+  std::vector<std::uint8_t> visited_columns(graph.columns, 0);
   std::vector<Component> result;
   for (std::size_t start = 0; start < graph.rows; ++start) {
-    bool has_edge = false;
-    graph.for_each_edge(start, [&](std::size_t, double) { has_edge = true; });
-    if (!has_edge || visited_rows[start]) {
+    if (visited_rows[start]) {
       continue;
     }
     Component component;
-    std::queue<std::pair<bool, std::size_t>> queue;
     visited_rows[start] = true;
-    queue.push({true, start});
-    while (!queue.empty()) {
-      const auto [is_row, index] = queue.front();
-      queue.pop();
-      if (is_row) {
-        component.rows.push_back(index);
-        graph.for_each_edge(index, [&](std::size_t column, double) {
-          if (!visited_columns[column]) {
-            visited_columns[column] = true;
-            queue.push({false, column});
-          }
-        });
-      } else {
-        component.columns.push_back(index);
-        for (std::size_t row : reverse[index]) {
+    component.rows.push_back(start);
+    // Use the row list as a BFS queue, expanding each new column immediately.
+    for (std::size_t head = 0; head < component.rows.size(); ++head) {
+      graph.for_each_edge(component.rows[head], [&](std::size_t column, double) {
+        if (visited_columns[column]) {
+          return;
+        }
+        visited_columns[column] = true;
+        component.columns.push_back(column);
+        for (std::size_t i = offsets[column]; i < offsets[column + 1]; ++i) {
+          const std::size_t row = reverse[i];
           if (!visited_rows[row]) {
             visited_rows[row] = true;
-            queue.push({true, row});
+            component.rows.push_back(row);
           }
         }
-      }
+      });
     }
     if (stats != nullptr) {
       ++stats->component_count;
@@ -3415,19 +3475,22 @@ WeightedGraph component_graph(const WeightedGraph& graph, const Component& compo
   for (std::size_t index = 0; index < component.columns.size(); ++index) {
     column_map[component.columns[index]] = static_cast<int>(index);
   }
-  CandidateRows candidates(component.rows.size(), component.columns.size());
+  WeightedGraph local;
+  local.rows = component.rows.size();
+  local.columns = component.columns.size();
+  local.row_edges.resize(local.rows);
   for (std::size_t local_row = 0; local_row < component.rows.size(); ++local_row) {
     graph.for_each_edge(component.rows[local_row],
                         [&](std::size_t column, double saving) {
       const int local_column = column_map[column];
       if (local_column >= 0) {
-        candidates.edges[local_row].push_back(
+        local.row_edges[local_row].push_back(
             {static_cast<std::uint32_t>(local_column), saving});
-        ++candidates.edge_count;
+        ++local.edge_count;
       }
     });
   }
-  return build_graph(candidates, WassersteinGraphStrategy::row_vectors, nullptr);
+  return local;
 }
 
 MatchingResult exhaustive_component(const WeightedGraph& graph) {
@@ -3908,9 +3971,18 @@ double wasserstein_distance_impl(const PreparedDiagram& first,
   MatchingResult matching(rows);
   if (component_strategy == WassersteinComponentStrategy::none) {
     const auto solver_start = Clock::now();
-    matching =
-        solve_graph(graph, config.matcher, config.warm_start, config.metric, stats,
-                    workspace);
+    // Keep the original tie order for duplicate points: swapping equivalent
+    // partners can change the order of the final floating-point sum.
+    std::span<const double> w2_columns;
+    if (config.matcher == WassersteinMatcherStrategy::adaptive &&
+        config.metric == WassersteinMetric::w2_l2 &&
+        graph.edge_count * 2 >= possible_pairs &&
+        first.finite_duplicate_representatives().size() == rows &&
+        second.finite_duplicate_representatives().size() == columns) {
+      w2_columns = second.finite_half_persistences();
+    }
+    matching = solve_graph(graph, config.matcher, config.warm_start, config.metric,
+                           stats, workspace, w2_columns);
     const auto solver_stop = Clock::now();
     if (stats != nullptr) {
       stats->solver_time_ns += elapsed_ns(solver_start, solver_stop);

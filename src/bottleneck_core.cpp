@@ -205,6 +205,13 @@ class ThresholdGraph {
         }
         offsets_.push_back(sparse_neighbors_.size());
       }
+      // All projected rows share the suffix [m, m+n). Keep one copy after
+      // the explicit CSR rows so the hot traversal still reads consecutive IDs.
+      if (!table_.second.empty()) {
+        for (std::size_t right = table_.second.size(); right < side_size_; ++right) {
+          sparse_neighbors_.push_back(static_cast<int>(right));
+        }
+      }
     } else if (strategy_ == AdjacencyStrategy::bitset64) {
       bits64_.assign(side_size_, 0);
       for (std::size_t left = 0; left < side_size_; ++left) {
@@ -264,7 +271,12 @@ class ThresholdGraph {
     if (strategy_ == AdjacencyStrategy::sparse_csr ||
         strategy_ == AdjacencyStrategy::x_sweep_csr) {
       if (cursor.next == cursor.end) {
-        return false;
+        if (cursor.left < table_.first.size() || table_.first.empty() ||
+            cursor.end == sparse_neighbors_.size()) {
+          return false;
+        }
+        cursor.next = offsets_.back();
+        cursor.end = sparse_neighbors_.size();
       }
       right = sparse_neighbors_[cursor.next++];
       emit(stats);
@@ -340,7 +352,8 @@ class ThresholdGraph {
   [[nodiscard]] std::size_t degree(std::size_t left, SolverStats* stats) const {
     if (strategy_ == AdjacencyStrategy::sparse_csr ||
         strategy_ == AdjacencyStrategy::x_sweep_csr) {
-      return offsets_[left + 1] - offsets_[left];
+      const std::size_t n = table_.first.size();
+      return offsets_[left + 1] - offsets_[left] + (left >= n ? n : 0);
     }
     if (strategy_ == AdjacencyStrategy::bitset64) {
       return std::popcount(bits64_[left]);
@@ -398,6 +411,10 @@ class ThresholdGraph {
     if (check(left, projected_second, stats)) {
       function(projected_second);
     }
+    if (strategy_ == AdjacencyStrategy::sparse_csr ||
+        strategy_ == AdjacencyStrategy::x_sweep_csr) {
+      return;  // The CSR cursor supplies the shared diagonal block.
+    }
     for (std::size_t projected_first = 0; projected_first < n; ++projected_first) {
       function(m + projected_first);
     }
@@ -410,10 +427,9 @@ class ThresholdGraph {
     const std::size_t m = table_.second.size();
     if (left < n) {
       const double birth = table_.first_births[left];
-      const double lower = std::nextafter(birth - threshold_,
-                                          -std::numeric_limits<double>::infinity());
-      const double upper = std::nextafter(birth + threshold_,
-                                          std::numeric_limits<double>::infinity());
+      const double window = detail::enclosing_radius(threshold_);
+      const double lower = birth - window;
+      const double upper = birth + window;
       auto begin = std::lower_bound(table_.second_sorted_births.begin(),
                                     table_.second_sorted_births.end(), lower);
       const auto end = std::upper_bound(begin, table_.second_sorted_births.end(), upper);
@@ -436,13 +452,7 @@ class ThresholdGraph {
       return;
     }
 
-    const std::size_t projected_second = left - n;
-    if (check(left, projected_second, stats)) {
-      function(projected_second);
-    }
-    for (std::size_t projected_first = 0; projected_first < n; ++projected_first) {
-      function(m + projected_first);
-    }
+    for_each_neighbor(left, stats, function);
   }
 
   bool check(std::size_t left, std::size_t right, SolverStats* stats) const {
@@ -1206,12 +1216,11 @@ bool mandatory_sparse_flow_within(const DistanceTable& table, double threshold,
     return true;
   }
 
+  const double window = detail::enclosing_radius(threshold);
   for (std::size_t left = 0; left < n; ++left) {
     const double birth = table.first_births[left];
-    const double lower = std::nextafter(
-        birth - threshold, -std::numeric_limits<double>::infinity());
-    const double upper = std::nextafter(
-        birth + threshold, std::numeric_limits<double>::infinity());
+    const double lower = birth - window;
+    const double upper = birth + window;
     auto begin = std::lower_bound(table.second_sorted_births.begin(),
                                   table.second_sorted_births.end(), lower);
     const auto end = std::upper_bound(begin, table.second_sorted_births.end(), upper);
@@ -1429,13 +1438,12 @@ std::vector<double> candidates(const DistanceTable& table, CandidateStrategy str
       !multiplicity_compressed) {
     const double upper_bound =
         (std::max)(table.first_max_diagonal, table.second_max_diagonal);
+    const double window = detail::enclosing_radius(upper_bound);
     std::uint64_t retained_cross = 0;
     for (std::size_t first : first_indices) {
       const double birth = table.first_births[first];
-      const double lower = std::nextafter(
-          birth - upper_bound, -std::numeric_limits<double>::infinity());
-      const double upper = std::nextafter(
-          birth + upper_bound, std::numeric_limits<double>::infinity());
+      const double lower = birth - window;
+      const double upper = birth + window;
       auto begin = std::lower_bound(table.second_sorted_births.begin(),
                                     table.second_sorted_births.end(), lower);
       const auto end = std::upper_bound(begin, table.second_sorted_births.end(), upper);
@@ -1749,17 +1757,13 @@ std::uint64_t x_window_pair_count(const PreparedDiagram& first,
   std::size_t lower_index = 0;
   std::size_t upper_index = 0;
   for (double birth : first_births) {
-    const double lower = std::nextafter(birth - upper,
-                                        -std::numeric_limits<double>::infinity());
-    const double higher = std::nextafter(birth + upper,
-                                         std::numeric_limits<double>::infinity());
     while (lower_index < second_births.size() &&
-           second_births[lower_index] < lower) {
+           birth - second_births[lower_index] > upper) {
       ++lower_index;
     }
     upper_index = (std::max)(upper_index, lower_index);
     while (upper_index < second_births.size() &&
-           second_births[upper_index] <= higher) {
+           second_births[upper_index] - birth <= upper) {
       ++upper_index;
     }
     x_window_pairs += static_cast<std::uint64_t>(upper_index - lower_index);
@@ -2253,12 +2257,18 @@ bool bottleneck_within(const PreparedDiagram& first, const PreparedDiagram& seco
                            config.matcher == MatcherStrategy::mandatory_sparse_flow ||
                            (config.adjacency == AdjacencyStrategy::adaptive &&
                             first.finite_points().size() + second.finite_points().size() >= 128);
+  // A single windowed decision only needs sampled and in-window distances.
+  auto distance = config.distance;
+  if (use_x_sweep && config.matcher == MatcherStrategy::adaptive &&
+      distance == DistanceStrategy::dense_aos) {
+    distance = DistanceStrategy::recompute_aos;
+  }
   if (use_x_sweep &&
       first.finite_points().size() > second.finite_points().size()) {
-    const DistanceTable table(second, first, config.distance);
+    const DistanceTable table(second, first, distance);
     return finite_within(table, threshold, config, stats);
   }
-  const DistanceTable table(first, second, config.distance);
+  const DistanceTable table(first, second, distance);
   return finite_within(table, threshold, config, stats);
 }
 
